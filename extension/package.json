@@ -2,7 +2,7 @@
   "name": "tree-orchestrate",
   "displayName": "Tree Orchestrate: Git Worktree Manager",
   "description": "Git worktree manager: open worktrees that are ready to run, reusing your dependencies",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "publisher": "t3chcrazy",
   "license": "MIT",
   "engines": {
@@ -38,7 +38,7 @@
       "treeOrchestrate": [
         {
           "id": "treeOrchestrate.panel",
-          "name": "Worktrees",
+          "name": "Worktrees, PRs and history",
           "type": "webview"
         }
       ]

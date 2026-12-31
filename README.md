@@ -157,6 +157,20 @@ Found a bug or have an idea? [Open an issue](https://github.com/t3chcrazy/tree-o
 `npm test` runs the core tests, `npm test` in `extension/` runs the extension tests, and
 `claude plugin test claude-mod` runs the mod tests.
 
+## Beyond worktrees
+
+The VS Code panel and the Claude mod have four tabs. The same data is available on the command line,
+which is how the agy and Codex add-ons use it.
+
+| Tab | Shows | Command |
+|---|---|---|
+| Worktrees | Every worktree with its dependency state; create, open, link, lock, remove | `wtm list` |
+| Launchpad | Open pull requests of this repository, grouped by what you need to do; open one in a worktree | `wtm prs`, `wtm pr <number>` |
+| Graph | Commit graph; changed files, new worktree at a commit | `wtm graph` |
+| File history | Commits that changed a file, following renames, with diffs | `wtm history <file>`, `wtm diff` |
+
+Launchpad needs the [GitHub CLI](https://cli.github.com) signed in (`gh auth login`).
+
 ## License
 
 [MIT](LICENSE)
