@@ -1,0 +1,165 @@
+{
+  "name": "tree-orchestrate",
+  "displayName": "Tree Orchestrate: Git Worktree Manager",
+  "description": "Git worktree manager: open worktrees that are ready to run, reusing your dependencies",
+  "version": "0.1.0",
+  "publisher": "local",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "SCM Providers"
+  ],
+  "main": "./dist/extension.cjs",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "extensionKind": [
+    "workspace"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false
+    },
+    "virtualWorkspaces": false
+  },
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "treeOrchestrate",
+          "title": "Tree Orchestrate",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "treeOrchestrate": [
+        {
+          "id": "treeOrchestrate.panel",
+          "name": "Worktrees",
+          "type": "webview"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "treeOrchestrate.create",
+        "title": "Create Worktree",
+        "category": "Tree Orchestrate",
+        "icon": "$(add)"
+      },
+      {
+        "command": "treeOrchestrate.open",
+        "title": "Open Worktree",
+        "category": "Tree Orchestrate"
+      },
+      {
+        "command": "treeOrchestrate.link",
+        "title": "Link Dependencies",
+        "category": "Tree Orchestrate"
+      },
+      {
+        "command": "treeOrchestrate.refresh",
+        "title": "Refresh",
+        "category": "Tree Orchestrate",
+        "icon": "$(refresh)"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "treeOrchestrate.create",
+          "when": "view == treeOrchestrate.panel",
+          "group": "navigation@1"
+        },
+        {
+          "command": "treeOrchestrate.refresh",
+          "when": "view == treeOrchestrate.panel",
+          "group": "navigation@2"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Tree Orchestrate",
+      "properties": {
+        "treeOrchestrate.worktreeDir": {
+          "type": "string",
+          "default": "../{repo}.worktrees",
+          "scope": "resource",
+          "markdownDescription": "Where new worktrees go, relative to the root checkout (absolute and `~/` paths work too). `{repo}` is the root folder's name."
+        },
+        "treeOrchestrate.link": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "node_modules"
+          ],
+          "scope": "resource",
+          "markdownDescription": "Folders to reuse from the root checkout: a name, matched at any depth, or a path from the root."
+        },
+        "treeOrchestrate.copy": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            ".env*"
+          ],
+          "scope": "resource",
+          "markdownDescription": "Files to copy from the root checkout. `*` matches within one path segment."
+        },
+        "treeOrchestrate.method": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "symlink",
+            "clone"
+          ],
+          "default": "auto",
+          "scope": "resource",
+          "enumDescriptions": [
+            "Symlink when that is safe for the root checkout, otherwise make a private copy.",
+            "Always symlink. Installing in a worktree can then change the root checkout.",
+            "Always make a private copy."
+          ]
+        },
+        "treeOrchestrate.autoLink": {
+          "type": "boolean",
+          "default": true,
+          "scope": "resource",
+          "markdownDescription": "Link dependencies when a worktree without them is opened."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "check": "tsc",
+    "build": "esbuild src/extension.ts --bundle --platform=node --format=cjs --target=node20 --external:vscode --outfile=dist/extension.cjs",
+    "test": "npm run build && node test/run.mjs",
+    "package": "npm run check && npm run build && vsce package --no-dependencies -o tree-orchestrate.vsix"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/vscode": "~1.90.0",
+    "@vscode/vsce": "^4.1.1",
+    "esbuild": "^0.28.2",
+    "typescript": "^7.0.0"
+  },
+  "keywords": [
+    "worktree",
+    "worktrees",
+    "git worktree",
+    "worktree manager",
+    "git worktree manager"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/t3chcrazy/tree-orchestrate.git",
+    "directory": "extension"
+  },
+  "icon": "media/icon.png"
+}

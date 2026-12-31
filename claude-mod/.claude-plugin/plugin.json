@@ -1,0 +1,27 @@
+{
+  "name": "tree-orchestrate",
+  "version": "0.1.0",
+  "description": "Git worktree manager: reuse the root checkout's dependencies in every worktree",
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "cli": {
+      "type": "string",
+      "title": "wtm command",
+      "description": "The wtm command, or a full path to dist/cli.js",
+      "default": "wtm"
+    },
+    "editor": {
+      "type": "string",
+      "title": "Editor command",
+      "description": "Command that opens a worktree in a new window",
+      "default": "code"
+    },
+    "autoLink": {
+      "type": "boolean",
+      "title": "Link automatically",
+      "description": "Link dependencies when a session starts in a worktree without them",
+      "default": true
+    }
+  },
+  "license": "MIT"
+}

@@ -1,0 +1,18 @@
+body { padding: 8px 10px; font-family: var(--vscode-font-family); font-size: var(--vscode-font-size); color: var(--vscode-foreground); }
+svg { display: block; width: 100%; margin-bottom: 8px; }
+svg line, svg path { stroke: var(--vscode-descriptionForeground); stroke-width: 1.5; fill: none; opacity: .6; }
+svg circle { fill: var(--vscode-textLink-foreground); }
+svg circle.ghost { fill: var(--vscode-sideBar-background); stroke: var(--vscode-descriptionForeground); }
+svg text { fill: var(--vscode-foreground); font-size: 12px; }
+svg text.warn { fill: var(--vscode-editorWarning-foreground); }
+.card { border: 1px solid var(--vscode-widget-border, rgba(128,128,128,.35)); border-radius: 6px; padding: 8px; margin-bottom: 8px; }
+.card.current { border-color: var(--vscode-focusBorder); }
+.title { font-weight: 600; overflow-wrap: anywhere; }
+.path, .meta { color: var(--vscode-descriptionForeground); font-size: .9em; overflow-wrap: anywhere; margin-top: 2px; }
+.badges { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
+.badge { border-radius: 9px; padding: 0 7px; background: var(--vscode-badge-background); color: var(--vscode-badge-foreground); font-size: .85em; }
+.badge.warn { background: transparent; border: 1px solid var(--vscode-editorWarning-foreground); color: var(--vscode-editorWarning-foreground); }
+.actions { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 8px; }
+button { border: 0; border-radius: 3px; padding: 3px 8px; cursor: pointer; font: inherit; font-size: .9em; background: var(--vscode-button-secondaryBackground); color: var(--vscode-button-secondaryForeground); }
+button.primary { background: var(--vscode-button-background); color: var(--vscode-button-foreground); }
+.message { color: var(--vscode-descriptionForeground); white-space: pre-wrap; }

@@ -1,0 +1,8 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "tree-orchestrate",
+  "displayName": "Tree Orchestrate",
+  "version": "0.1.0",
+  "description": "Git worktree manager: reuse the root checkout's dependencies in every worktree",
+  "license": "MIT"
+}

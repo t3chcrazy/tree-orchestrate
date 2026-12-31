@@ -1,0 +1,38 @@
+{
+  "name": "tree-orchestrate",
+  "version": "0.1.0",
+  "description": "Git worktree manager: open worktrees that are ready to run, reusing your dependencies",
+  "type": "module",
+  "bin": {
+    "wtm": "dist/cli.js",
+    "tree-orchestrate": "dist/cli.js"
+  },
+  "exports": "./dist/core.js",
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "tsc && chmod +x dist/cli.js",
+    "test": "node --test test/*.test.ts",
+    "prepare": "npm run build"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^7.0.0"
+  },
+  "license": "MIT",
+  "keywords": [
+    "worktree",
+    "worktrees",
+    "git worktree",
+    "worktree manager",
+    "git worktree manager"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/t3chcrazy/tree-orchestrate.git"
+  }
+}

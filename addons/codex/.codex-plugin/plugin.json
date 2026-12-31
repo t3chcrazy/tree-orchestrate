@@ -1,0 +1,7 @@
+{
+  "name": "tree-orchestrate",
+  "version": "0.1.0",
+  "description": "Git worktree manager: reuse the root checkout's dependencies in every worktree",
+  "skills": "./skills/",
+  "license": "MIT"
+}

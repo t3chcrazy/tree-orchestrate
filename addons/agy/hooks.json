@@ -1,0 +1,5 @@
+{
+  "tree-orchestrate": {
+    "SessionStart": [{ "type": "command", "command": "wtm auto --hook agy", "timeout": 600 }]
+  }
+}

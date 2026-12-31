@@ -1,0 +1,10 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume",
+        "hooks": [{ "type": "command", "command": "wtm auto --hook codex", "timeout": 600, "statusMessage": "Linking worktree dependencies" }]
+      }
+    ]
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "name": "tree-orchestrate",
+  "plugins": [
+    {
+      "name": "tree-orchestrate",
+      "source": { "source": "local", "path": "./addons/codex" },
+      "policy": { "installation": "AVAILABLE", "authentication": "ON_INSTALL" },
+      "category": "Productivity"
+    }
+  ]
+}

@@ -1,0 +1,181 @@
+import { existsSync } from 'node:fs';
+import { mkdir, readFile, realpath } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { basename, join, resolve } from 'node:path';
+import { editedCopies, link, readState, status, unlink, type Config, type DepsStatus, type Item } from './deps.ts';
+import { git, gitOk } from './git.ts';
+import { stackInfo, type StackInfo } from './stack.ts';
+
+export type { Config, DepsStatus, Item, Method } from './deps.ts';
+export type { StackInfo } from './stack.ts';
+
+export const CONFIG_FILE = '.tree-orchestrate.json';
+export const DEFAULTS: Config = {
+  worktreeDir: '../{repo}.worktrees',
+  link: ['node_modules'],
+  copy: ['.env*'],
+  method: 'auto',
+};
+
+export interface Worktree {
+  path: string;
+  head: string;
+  branch?: string;
+  isMain: boolean;
+  bare: boolean;
+  locked: boolean;
+  prunable: boolean;
+}
+
+export interface WorktreeInfo extends Worktree {
+  /** Uncommitted and untracked files. */
+  changes: number;
+  base?: string;
+  ahead: number;
+  behind: number;
+  deps: DepsStatus;
+  stack?: StackInfo;
+}
+
+/** Every worktree of the repository, whichever tool created it. The root checkout comes first. */
+export async function worktrees(cwd: string): Promise<Worktree[]> {
+  const out = await git(cwd, 'worktree', 'list', '--porcelain', '-z');
+  return out.split('\0\0').filter(Boolean).map((block, index) => {
+    const fields = new Map(block.split('\0').map((line) => {
+      const [key, ...rest] = line.split(' ');
+      return [key, rest.join(' ')] as const;
+    }));
+    return {
+      path: fields.get('worktree')!,
+      head: fields.get('HEAD') ?? '',
+      branch: fields.get('branch')?.replace('refs/heads/', ''),
+      isMain: index === 0,
+      bare: fields.has('bare'),
+      locked: fields.has('locked'),
+      prunable: fields.has('prunable'),
+    };
+  });
+}
+
+/** Defaults, then the repository's config file, then the caller's settings. */
+export async function loadConfig(root: string, overrides: Partial<Config> = {}): Promise<Config> {
+  const file = join(root, CONFIG_FILE);
+  const fromFile = existsSync(file) ? JSON.parse(await readFile(file, 'utf8')) : {};
+  const set = Object.fromEntries(Object.entries(overrides).filter(([, v]) => v !== undefined));
+  return { ...DEFAULTS, ...fromFile, ...set };
+}
+
+/** The folder new worktrees go in, from the `worktreeDir` setting. */
+export const worktreeParent = (root: string, config: Config) =>
+  resolve(root, config.worktreeDir.replace(/^~(?=\/|$)/, homedir()).replaceAll('{repo}', basename(root)));
+
+async function context(cwd: string, overrides?: Partial<Config>) {
+  const all = await worktrees(cwd);
+  const [main] = all;
+  if (main.bare) throw new Error('Bare repositories have no root checkout to take dependencies from.');
+  return { all, root: main.path, config: await loadConfig(main.path, overrides) };
+}
+
+/** Finds a worktree by branch name or by any path inside it. */
+async function find(all: Worktree[], cwd: string, target = '.'): Promise<Worktree> {
+  const byBranch = all.find((w) => w.branch === target);
+  if (byBranch) return byBranch;
+  const path = await realpath(resolve(cwd, target)).catch(() => undefined);
+  const top = path && (await git(path, 'rev-parse', '--show-toplevel').catch(() => '')).trim();
+  const match = all.find((w) => w.path === top);
+  if (!match) throw new Error(`No worktree for '${target}'.`);
+  return match;
+}
+
+async function trunkBranch(root: string): Promise<string | undefined> {
+  const remote = (await git(root, 'symbolic-ref', '--short', 'refs/remotes/origin/HEAD').catch(() => '')).trim();
+  for (const name of [remote.replace(/^origin\//, ''), 'main', 'master']) {
+    if (name && (await gitOk(root, 'rev-parse', '--verify', '-q', `refs/heads/${name}`))) return name;
+  }
+  return remote || undefined;
+}
+
+export async function list(cwd: string, overrides?: Partial<Config>): Promise<WorktreeInfo[]> {
+  const { all, root, config } = await context(cwd, overrides);
+  const trunk = await trunkBranch(root);
+  const branches = all.flatMap((w) => w.branch ?? []);
+  return Promise.all(all.map(async (w) => {
+    const info: WorktreeInfo = { ...w, changes: 0, base: trunk, ahead: 0, behind: 0, deps: 'none' };
+    if (w.prunable || !existsSync(w.path)) return info;
+    info.changes = (await git(w.path, 'status', '--porcelain')).split('\n').filter(Boolean).length;
+    info.deps = await status(root, w.path, config);
+    if (trunk && w.head) {
+      const counts = await git(w.path, 'rev-list', '--left-right', '--count', `${trunk}...HEAD`);
+      [info.behind, info.ahead] = counts.trim().split(/\s+/).map(Number);
+    }
+    if (trunk && w.branch && w.branch !== trunk) info.stack = await stackInfo(w.path, w.branch, trunk, branches);
+    return info;
+  }));
+}
+
+export async function linkWorktree(cwd: string, target?: string, overrides?: Partial<Config>): Promise<Item[]> {
+  const { all, root, config } = await context(cwd, overrides);
+  return link(root, (await find(all, cwd, target)).path, config);
+}
+
+/**
+ * For agent session hooks: links a worktree that has no dependencies yet, and does nothing
+ * anywhere else, including outside a git repository.
+ */
+export async function autoLink(cwd: string): Promise<{ path: string; items: Item[] } | undefined> {
+  if (!(await gitOk(cwd, 'rev-parse', '--show-toplevel'))) return undefined;
+  const all = await worktrees(cwd);
+  const tree = await find(all, cwd, cwd);
+  if (tree.isMain || all[0].bare) return undefined;
+  const { root, config } = await context(cwd);
+  if ((await status(root, tree.path, config)) !== 'missing') return undefined;
+  return { path: tree.path, items: await link(root, tree.path, config) };
+}
+
+export async function unlinkWorktree(cwd: string, target?: string, force = false): Promise<string[]> {
+  const { all, root } = await context(cwd);
+  return unlink(root, (await find(all, cwd, target)).path, force);
+}
+
+export interface CreateOptions {
+  base?: string;
+  path?: string;
+  link?: boolean;
+}
+
+export async function create(cwd: string, branch: string, options: CreateOptions = {}, overrides?: Partial<Config>) {
+  const { root, config } = await context(cwd, overrides);
+  await git(root, 'check-ref-format', '--branch', branch);
+  if (options.base?.startsWith('-')) throw new Error(`Invalid base '${options.base}'.`);
+  const path = options.path
+    ? resolve(cwd, options.path)
+    : resolve(worktreeParent(root, config), branch.replaceAll('/', '-'));
+  await mkdir(resolve(path, '..'), { recursive: true });
+
+  const local = await gitOk(root, 'rev-parse', '--verify', '-q', `refs/heads/${branch}`);
+  const remote = (await git(root, 'for-each-ref', '--format=%(refname)', `refs/remotes/*/${branch}`)).trim();
+  if (local || (remote && !options.base)) await git(root, 'worktree', 'add', path, branch);
+  else await git(root, 'worktree', 'add', '-b', branch, path, options.base ?? 'HEAD');
+
+  const tree = await realpath(path);
+  const items = options.link === false ? [] : await link(root, tree, config);
+  return { path: tree, items };
+}
+
+/** Removes a worktree, keeping its branch. Refuses to lose work unless `force` is set. */
+export async function remove(cwd: string, target: string, force = false): Promise<string> {
+  const { all, root } = await context(cwd);
+  const tree = await find(all, cwd, target);
+  if (tree.isMain) throw new Error('Refusing to remove the root checkout.');
+  if (tree.locked) throw new Error('This worktree is locked. Run `git worktree unlock` first.');
+  if (!force) {
+    const dirty = await git(tree.path, 'status', '--porcelain');
+    if (dirty.trim()) throw new Error(`Uncommitted changes (use --force to discard):\n${dirty.trimEnd()}`);
+    const edited = await editedCopies(root, tree.path);
+    if (edited.length) throw new Error(`Edited copies would be lost (use --force to discard): ${edited.join(', ')}`);
+  }
+  // Links go first so that nothing can reach the root's folders through them.
+  if ((await readState(tree.path)).length) await unlink(root, tree.path, true);
+  await git(root, 'worktree', 'remove', ...(force ? ['--force'] : []), tree.path);
+  return tree.path;
+}
