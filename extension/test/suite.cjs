@@ -5,7 +5,7 @@ const path = require('node:path');
 const vscode = require('vscode');
 
 exports.run = async () => {
-  const extension = vscode.extensions.getExtension('local.tree-orchestrate');
+  const extension = vscode.extensions.getExtension('t3chcrazy.tree-orchestrate');
   assert.ok(extension, 'extension not found');
   const api = await extension.activate();
   await api.ready;

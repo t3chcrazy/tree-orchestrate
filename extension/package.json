@@ -3,7 +3,7 @@
   "displayName": "Tree Orchestrate: Git Worktree Manager",
   "description": "Git worktree manager: open worktrees that are ready to run, reusing your dependencies",
   "version": "0.1.0",
-  "publisher": "local",
+  "publisher": "t3chcrazy",
   "license": "MIT",
   "engines": {
     "vscode": "^1.90.0"
