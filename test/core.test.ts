@@ -138,3 +138,14 @@ test('unlink leaves a folder that an install put in place of the link', async ()
   await unlinkWorktree(root, 'installed');
   assert.ok(existsSync(join(path, 'node_modules/new')));
 });
+
+test('a worktree whose folder was deleted can be removed by path or branch', async () => {
+  const first = await create(root, 'gone-by-path');
+  const second = await create(root, 'gone-by-name');
+  rmSync(first.path, { recursive: true, force: true });
+  rmSync(second.path, { recursive: true, force: true });
+  await assert.rejects(linkWorktree(root, first.path), /no longer exists/);
+  await remove(root, first.path);
+  await remove(root, 'gone-by-name');
+  assert.equal((await list(root)).length, 1);
+});

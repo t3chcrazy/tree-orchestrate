@@ -82,7 +82,8 @@ async function find(all: Worktree[], cwd: string, target = '.'): Promise<Worktre
   if (byBranch) return byBranch;
   const path = await realpath(resolve(cwd, target)).catch(() => undefined);
   const top = path && (await git(path, 'rev-parse', '--show-toplevel').catch(() => '')).trim();
-  const match = all.find((w) => w.path === top);
+  // A worktree whose folder was deleted can still be named by the path git recorded.
+  const match = all.find((w) => w.path === top) ?? all.find((w) => w.prunable && w.path === resolve(cwd, target));
   if (!match) throw new Error(`No worktree for '${target}'.`);
   return match;
 }
@@ -115,7 +116,9 @@ export async function list(cwd: string, overrides?: Partial<Config>): Promise<Wo
 
 export async function linkWorktree(cwd: string, target?: string, overrides?: Partial<Config>): Promise<Item[]> {
   const { all, root, config } = await context(cwd, overrides);
-  return link(root, (await find(all, cwd, target)).path, config);
+  const tree = await find(all, cwd, target);
+  if (tree.prunable) throw new Error(`The folder ${tree.path} no longer exists.`);
+  return link(root, tree.path, config);
 }
 
 /**
@@ -162,12 +165,37 @@ export async function create(cwd: string, branch: string, options: CreateOptions
   return { path: tree, items };
 }
 
+/** Uncommitted files in a worktree, one `XY path` line each. */
+export async function changes(cwd: string, target: string): Promise<string> {
+  const { all } = await context(cwd);
+  return (await git((await find(all, cwd, target)).path, 'status', '--short')).trimEnd();
+}
+
+/** A locked worktree cannot be removed or pruned until it is unlocked. */
+export async function lock(cwd: string, target: string, on: boolean): Promise<string> {
+  const { all, root } = await context(cwd);
+  const tree = await find(all, cwd, target);
+  if (tree.isMain) throw new Error('The root checkout cannot be locked.');
+  await git(root, 'worktree', on ? 'lock' : 'unlock', tree.path);
+  return tree.path;
+}
+
+export async function prune(cwd: string): Promise<string> {
+  const { root } = await context(cwd);
+  return (await git(root, 'worktree', 'prune', '--verbose')).trim();
+}
+
 /** Removes a worktree, keeping its branch. Refuses to lose work unless `force` is set. */
 export async function remove(cwd: string, target: string, force = false): Promise<string> {
   const { all, root } = await context(cwd);
   const tree = await find(all, cwd, target);
   if (tree.isMain) throw new Error('Refusing to remove the root checkout.');
   if (tree.locked) throw new Error('This worktree is locked. Run `git worktree unlock` first.');
+  // Nothing on disk to lose: git only has to forget the record.
+  if (tree.prunable) {
+    await git(root, 'worktree', 'remove', tree.path);
+    return tree.path;
+  }
   if (!force) {
     const dirty = await git(tree.path, 'status', '--porcelain');
     if (dirty.trim()) throw new Error(`Uncommitted changes (use --force to discard):\n${dirty.trimEnd()}`);

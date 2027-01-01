@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
 import { parseArgs } from 'node:util';
-import { autoLink, create, linkWorktree, list, remove, unlinkWorktree, type Item, type Method } from './core.ts';
+import { autoLink, changes, create, linkWorktree, list, lock, prune, remove, unlinkWorktree, type Item, type Method } from './core.ts';
+import { git } from './git.ts';
+import { checkoutPullRequest, diff, fileHistory, graph, pullRequests } from './insight.ts';
 
 const HELP = `Usage: wtm <command>
 
@@ -9,7 +11,15 @@ const HELP = `Usage: wtm <command>
   create <branch> [--base ref] [--path dir] [--no-link]
   link [branch|path]            Reuse the root checkout's dependencies
   unlink [branch|path]          Remove what link added, so you can install separately
-  remove <branch|path>          Remove a worktree (the branch is kept)
+  remove <branch|path>          Remove a worktree (the branch is kept unless --delete-branch)
+  changes [branch|path]         Show uncommitted files in a worktree
+  lock|unlock <branch|path>     Protect a worktree from removal, or lift that
+  prune                         Forget worktrees whose folders are gone
+  graph [ref] [--json]          Commit graph of all branches, or of one
+  history <file> [--json]       Commits that changed a file, following renames
+  diff <commit> [file...]       Files a commit changed, or its changes to files
+  prs [--json]                  Open pull requests, grouped by what you need to do
+  pr <number>                   Open a pull request's branch in a worktree
   restack [path]                Run 'gh stack rebase' in a worktree
   auto [--hook codex|agy]       Link the current worktree if it needs it (for agent hooks)
 
@@ -60,6 +70,7 @@ async function main() {
       json: { type: 'boolean' }, force: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
       symlink: { type: 'boolean' }, clone: { type: 'boolean' }, 'no-link': { type: 'boolean' },
       base: { type: 'string' }, path: { type: 'string' }, hook: { type: 'string' },
+      'delete-branch': { type: 'boolean' },
     },
   });
   const [command, target] = positionals;
@@ -102,8 +113,55 @@ async function main() {
       const removed = await unlinkWorktree(cwd, target, values.force);
       return console.log(removed.length ? `Removed: ${removed.join(', ')}` : 'Nothing to remove.');
     }
-    case 'remove':
-      return console.log(`Removed ${await remove(cwd, need(), values.force)}`);
+    case 'remove': {
+      const tree = (await list(cwd)).find((t) => t.branch === need() || t.path === target);
+      console.log(`Removed ${await remove(cwd, need(), values.force)}`);
+      // -d only: git refuses to drop a branch with commits that are nowhere else.
+      if (values['delete-branch'] && tree?.branch) console.log((await git(cwd, 'branch', '-d', tree.branch)).trim());
+      return;
+    }
+    case 'changes':
+      return console.log((await changes(cwd, target ?? cwd)) || 'Nothing uncommitted.');
+    case 'lock':
+    case 'unlock':
+      return console.log(`${command === 'lock' ? 'Locked' : 'Unlocked'} ${await lock(cwd, need(), command === 'lock')}`);
+    case 'prune':
+      return console.log((await prune(cwd)) || 'Nothing to prune.');
+    case 'graph': {
+      const rows = await graph(cwd, target);
+      if (values.json) return console.log(JSON.stringify(rows));
+      for (const r of rows) {
+        const refs = r.refs.length ? `(${r.refs.join(', ')}) ` : '';
+        console.log(`${'│ '.repeat(r.lane)}● ${r.sha.slice(0, 7)} ${refs}${r.subject}  - ${r.author}, ${r.when}`);
+      }
+      return;
+    }
+    case 'history': {
+      const found = await fileHistory(cwd, need());
+      if (values.json) return console.log(JSON.stringify(found));
+      if (!found.file) {
+        return console.log(found.matches.length ? `Several files match:\n${found.matches.join('\n')}` : 'No tracked file matches.');
+      }
+      console.log(found.file);
+      for (const c of found.commits) console.log(`${c.sha.slice(0, 7)} +${c.added} -${c.removed}  ${c.subject}  - ${c.author}, ${c.when}`);
+      return;
+    }
+    case 'diff':
+      return console.log(await diff(cwd, need(), positionals.slice(2)));
+    case 'prs': {
+      const groups = await pullRequests(cwd);
+      if (values.json) return console.log(JSON.stringify(groups));
+      if (!groups.length) return console.log('No open pull requests.');
+      for (const g of groups) {
+        console.log(g.title);
+        for (const p of g.prs) console.log(`  #${p.number} ${p.title}  [${p.branch}, checks ${p.checks}${p.conflicts ? ', conflicts' : ''}]`);
+      }
+      return;
+    }
+    case 'pr': {
+      const made = await checkoutPullRequest(cwd, Number(need()));
+      return console.log(`${made.branch}\n${made.path}`);
+    }
     case 'restack': {
       const child = spawn('gh', ['stack', 'rebase'], { cwd: target ?? cwd, stdio: 'inherit' });
       child.on('error', (e) => { console.error(e.message); process.exitCode = 1; });

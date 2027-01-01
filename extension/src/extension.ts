@@ -3,10 +3,11 @@ import { realpath } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import * as vscode from 'vscode';
 import {
-  create, linkWorktree, list, loadConfig, remove, unlinkWorktree, worktreeParent, worktrees,
+  changes, create, linkWorktree, list, loadConfig, lock, remove, unlinkWorktree, worktreeParent, worktrees,
   type Config, type Method, type Worktree, type WorktreeInfo,
 } from '../../src/core.ts';
 import { git } from '../../src/git.ts';
+import { checkoutPullRequest, diff, fileHistory, graph, pullRequests } from '../../src/insight.ts';
 
 const settings = () => vscode.workspace.getConfiguration('treeOrchestrate', vscode.workspace.workspaceFolders?.[0]?.uri);
 
@@ -54,7 +55,7 @@ async function pickWorktree(cwd: string, title: string, filter: (w: Worktree) =>
   return (await vscode.window.showQuickPick(items, { title, matchOnDescription: true }))?.tree;
 }
 
-async function createFlow(): Promise<void> {
+async function createFlow(from?: string): Promise<void> {
   const { cwd } = await repository();
   const [main] = await worktrees(cwd);
   const config = await loadConfig(main.path, overrides());
@@ -62,10 +63,11 @@ async function createFlow(): Promise<void> {
   const used = new Set((await worktrees(cwd)).map((w) => w.branch));
 
   const NEW = '$(add) New branch…';
-  const choice = await vscode.window.showQuickPick([NEW, ...branches.filter((b) => !used.has(b))], { title: 'Branch for the new worktree' });
+  // Starting at a commit always means a new branch, so there is nothing to choose.
+  const choice = from ? NEW : await vscode.window.showQuickPick([NEW, ...branches.filter((b) => !used.has(b))], { title: 'Branch for the new worktree' });
   if (!choice) return;
   let branch = choice;
-  let base: string | undefined;
+  let base = from;
   if (choice === NEW) {
     const name = await vscode.window.showInputBox({
       title: 'New branch name',
@@ -75,7 +77,7 @@ async function createFlow(): Promise<void> {
     branch = name.trim();
     const head = (await git(cwd, 'branch', '--show-current')).trim();
     const ordered = [...new Set([head, ...branches].filter(Boolean))];
-    base = await vscode.window.showQuickPick(ordered, { title: `Start '${branch}' from` });
+    base ??= await vscode.window.showQuickPick(ordered, { title: `Start '${branch}' from` });
     if (!base) return;
   }
 
@@ -108,16 +110,21 @@ async function linkFlow(cwd: string, path: string): Promise<void> {
 }
 
 async function removeFlow(cwd: string, tree: Worktree): Promise<void> {
+  const DROP = 'Remove and Delete Branch';
   const ok = await vscode.window.showWarningMessage(
-    `Remove the worktree '${label(tree)}'?`, { modal: true, detail: `${tree.path}\n\nThe branch is kept.` }, 'Remove');
+    `Remove the worktree '${label(tree)}'?`, { modal: true, detail: `${tree.path}\n\nThe branch is kept unless you delete it.` },
+    'Remove', ...(tree.branch ? [DROP] : []));
   if (!ok) return;
   try {
     await progress('Removing worktree…', () => remove(cwd, tree.path));
   } catch (error) {
     const forced = await vscode.window.showWarningMessage(
       'Removing would lose work.', { modal: true, detail: `${message(error)}\n\nThis cannot be undone.` }, 'Discard and Remove');
-    if (forced) await progress('Removing worktree…', () => remove(cwd, tree.path, true));
+    if (!forced) return;
+    await progress('Removing worktree…', () => remove(cwd, tree.path, true));
   }
+  // -d only: git keeps a branch whose commits are nowhere else, and says why.
+  if (ok === DROP && tree.branch) await git(cwd, 'branch', '-d', tree.branch);
 }
 
 function restack(path: string) {
@@ -125,6 +132,19 @@ function restack(path: string) {
   const terminal = vscode.window.createTerminal({ name: 'Restack', cwd: path });
   terminal.show();
   terminal.sendText('gh stack rebase');
+}
+
+interface Message {
+  command: string;
+  path?: string;
+  tab?: string;
+  file?: string;
+  key?: string;
+  sha?: string;
+  paths?: string[];
+  number?: number;
+  url?: string;
+  text?: string;
 }
 
 class Panel implements vscode.WebviewViewProvider {
@@ -149,9 +169,46 @@ class Panel implements vscode.WebviewViewProvider {
     view.onDidChangeVisibility(() => view.visible && this.refresh());
   }
 
-  private async receive({ command, path }: { command: string; path?: string }) {
+  private post(data: unknown) {
+    return this.view?.webview.postMessage(data);
+  }
+
+  /** Reads what a tab shows; a failure is written in the tab. */
+  private async read(task: () => Promise<unknown>) {
+    try {
+      await this.post(await task());
+    } catch (error) {
+      await this.post({ problem: message(error) });
+    }
+  }
+
+  private async receive(m: Message) {
+    const { command, path } = m;
     if (command === 'ready') return this.refresh();
     const { cwd } = await repository();
+    if (command === 'tab') {
+      if (m.tab === 'launchpad') return this.read(async () => ({ prs: await pullRequests(cwd) }));
+      if (m.tab === 'graph') return this.read(async () => ({ graph: { rows: await graph(cwd) } }));
+      return m.tab === 'worktrees' ? void (await this.refresh()) : undefined;
+    }
+    if (command === 'history') return this.read(async () => ({ tab: 'history', open: undefined, history: await fileHistory(cwd, m.file ?? '') }));
+    if (command === 'detail') {
+      const text = await diff(cwd, m.sha ?? '', m.paths).catch(message);
+      return void (await this.post({ detail: { key: m.key, text } }));
+    }
+    if (command === 'copy') return void (await vscode.env.clipboard.writeText(m.text ?? ''));
+    if (command === 'openUrl') {
+      if (m.url?.startsWith('https://')) await vscode.env.openExternal(vscode.Uri.parse(m.url));
+      return;
+    }
+    if (command === 'branchAt') {
+      await createFlow(m.sha);
+      return void (await this.refresh());
+    }
+    if (command === 'openPr') {
+      const made = await progress(`Opening #${m.number} in a worktree…`, () => checkoutPullRequest(cwd, m.number ?? 0));
+      return void (await open(made.path, true));
+    }
     const tree = (await worktrees(cwd)).find((w) => w.path === path);
     if (!tree) return this.refresh();
     if (command === 'openNew' || command === 'openHere') return void (await open(tree.path, command === 'openNew'));
@@ -159,6 +216,11 @@ class Panel implements vscode.WebviewViewProvider {
     if (command === 'unlink') await unlinkWorktree(cwd, tree.path);
     if (command === 'remove') await removeFlow(cwd, tree);
     if (command === 'restack') return restack(tree.path);
+    if (command === 'lock' || command === 'unlock') await lock(cwd, tree.path, command === 'lock');
+    if (command === 'changes') return void (await this.post({ detail: { key: tree.path, text: await changes(cwd, tree.path) } }));
+    if (command === 'commits') {
+      return this.read(async () => ({ tab: 'graph', open: undefined, graph: { ref: tree.branch, rows: await graph(cwd, tree.branch) } }));
+    }
     await this.refresh();
   }
 
@@ -204,7 +266,7 @@ export function activate(context: vscode.ExtensionContext) {
 
   context.subscriptions.push(
     vscode.window.registerWebviewViewProvider('treeOrchestrate.panel', panel),
-    command('create', createFlow),
+    command('create', () => createFlow()),
     command('refresh', async () => {}),
     command('open', async () => {
       const { cwd, current } = await repository();

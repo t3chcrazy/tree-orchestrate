@@ -1,6 +1,6 @@
 {
   "name": "tree-orchestrate",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Git worktree manager: open worktrees that are ready to run, reusing your dependencies",
   "type": "module",
   "bin": {

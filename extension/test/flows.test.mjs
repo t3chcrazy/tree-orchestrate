@@ -127,3 +127,22 @@ test('a changed folder setting is used, and unknown paths are ignored', async ()
   await send('openNew', '/not/a/worktree');
   assert.equal(opened.length, before);
 });
+
+test('the other tabs read commits, file history and diffs, and report a bad request', async () => {
+  await send('tab', undefined);
+  await receive({ command: 'tab', tab: 'graph' });
+  const rows = posted.at(-1).graph.rows;
+  assert.equal(rows[0].subject, 'base');
+  await receive({ command: 'history', file: 'lock' });
+  assert.equal(posted.at(-1).history.file, 'package-lock.json');
+  await receive({ command: 'detail', key: 'k', sha: rows[0].sha });
+  assert.match(posted.at(-1).detail.text, /package-lock\.json/);
+  await receive({ command: 'commits', path: outside });
+  assert.equal(posted.at(-1).graph.ref, 'outside');
+  await receive({ command: 'detail', key: 'k', sha: '--all' });
+  assert.match(posted.at(-1).detail.text, /Invalid revision/);
+  await receive({ command: 'lock', path: outside });
+  assert.equal(posted.at(-1).trees.find((t) => t.path === outside).locked, true);
+  await receive({ command: 'unlock', path: outside });
+  assert.deepEqual(errors, []);
+});

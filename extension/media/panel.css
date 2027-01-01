@@ -1,7 +1,7 @@
 body { padding: 8px 10px; font-family: var(--vscode-font-family); font-size: var(--vscode-font-size); color: var(--vscode-foreground); }
 svg { display: block; width: 100%; margin-bottom: 8px; }
-svg line, svg path { stroke: var(--vscode-descriptionForeground); stroke-width: 1.5; fill: none; opacity: .6; }
-svg circle { fill: var(--vscode-textLink-foreground); }
+svg:not(.lanes) line, svg:not(.lanes) path { stroke: var(--vscode-descriptionForeground); stroke-width: 1.5; fill: none; opacity: .6; }
+svg:not(.lanes) circle { fill: var(--vscode-textLink-foreground); }
 svg circle.ghost { fill: var(--vscode-sideBar-background); stroke: var(--vscode-descriptionForeground); }
 svg text { fill: var(--vscode-foreground); font-size: 12px; }
 svg text.warn { fill: var(--vscode-editorWarning-foreground); }
@@ -16,3 +16,23 @@ svg text.warn { fill: var(--vscode-editorWarning-foreground); }
 button { border: 0; border-radius: 3px; padding: 3px 8px; cursor: pointer; font: inherit; font-size: .9em; background: var(--vscode-button-secondaryBackground); color: var(--vscode-button-secondaryForeground); }
 button.primary { background: var(--vscode-button-background); color: var(--vscode-button-foreground); }
 .message { color: var(--vscode-descriptionForeground); white-space: pre-wrap; }
+nav { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 10px; }
+h3 { font-size: 1em; margin: 10px 0 4px; }
+.item { border-radius: 6px; }
+.item.open { background: var(--vscode-list-inactiveSelectionBackground); }
+button.row { display: flex; align-items: center; gap: 8px; width: 100%; text-align: left; padding: 0 6px; min-height: 26px; background: transparent; color: var(--vscode-foreground); font-size: 1em; }
+button.row:hover { background: var(--vscode-list-hoverBackground); }
+button.link { display: block; background: transparent; color: var(--vscode-textLink-foreground); padding: 2px 0; }
+.grow { flex: 1; min-width: 0; }
+.subject { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.subject .badge { margin-right: 4px; }
+svg.lanes { width: auto; flex: none; margin: 0; }
+svg.churn rect.add { fill: var(--vscode-gitDecoration-addedResourceForeground); }
+svg.churn rect.del { fill: var(--vscode-gitDecoration-deletedResourceForeground); }
+.below { padding: 4px 6px 8px; }
+.item > .actions, .item > .meta { padding: 4px 6px 8px; margin: 0; }
+pre.code { overflow-x: auto; max-height: 320px; font-family: var(--vscode-editor-font-family); font-size: .85em; margin: 6px 0; padding: 4px 6px; background: var(--vscode-textCodeBlock-background); }
+.add { color: var(--vscode-gitDecoration-addedResourceForeground); }
+.del { color: var(--vscode-gitDecoration-deletedResourceForeground); }
+.hunk { color: var(--vscode-descriptionForeground); }
+input { width: 100%; box-sizing: border-box; margin-bottom: 8px; padding: 4px 6px; background: var(--vscode-input-background); color: var(--vscode-input-foreground); border: 1px solid var(--vscode-input-border, transparent); }

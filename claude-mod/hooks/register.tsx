@@ -1,47 +1,22 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { Tree, View } from '../types'
+import type { FileHistory, Tab, Tree, View } from '../types'
+import { card, plusCard } from './picture'
+import { cd, facts, name, nodes, short, status, verdict } from './tree'
+import { churn, commitCard, graphCard, prCard } from './views'
 
 const PANE = 'worktrees'
+const TOOL = 'show_worktrees'
+const TABS: { id: Tab; label: string }[] = [
+  { id: 'worktrees', label: 'Worktrees' },
+  { id: 'launchpad', label: 'Launchpad' },
+  { id: 'graph', label: 'Graph' },
+  { id: 'history', label: 'File history' },
+]
 const view = atom({ plugin: 'tree-orchestrate', key: 'view' } as const, { trees: [] } as View, {
-  shape: 'view-1',
+  shape: 'view-2',
 })
-
-const DEPS: Record<string, string> = {
-  shared: 'shared with root',
-  'shared-outdated': 'shared, lockfile differs',
-  copy: 'own copy',
-  'needs-install': 'own copy, run install',
-  own: 'own folder',
-  missing: 'not linked',
-}
-
-const name = (t: Tree) => t.branch ?? `detached ${t.head.slice(0, 7)}`
-
-/** One line per branch, indented under the branch it forked from. */
-export function graph(trees: readonly Tree[]): string[] {
-  const parents = new Map<string, string | undefined>()
-  const restack = new Set<string>()
-  for (const t of trees) {
-    const id = name(t)
-    const parent = t.branch && t.branch !== t.base ? (t.stack?.parent ?? t.base) : undefined
-    parents.set(id, parent)
-    if (parent && !parents.has(parent)) parents.set(parent, undefined)
-    if (t.stack?.needsRestack) restack.add(id)
-  }
-  const lines: string[] = []
-  const seen = new Set<string>()
-  const visit = (id: string, depth: number) => {
-    if (seen.has(id)) return
-    seen.add(id)
-    lines.push(`${depth ? `${'  '.repeat(depth - 1)}└ ` : ''}${restack.has(id) ? '⚠ ' : ''}${id}`)
-    for (const [child, parent] of parents) if (parent === id) visit(child, depth + 1)
-  }
-  for (const [id, parent] of parents) if (!parent) visit(id, 0)
-  for (const id of parents.keys()) visit(id, 0)
-  return lines
-}
 
 async function wtm($: EngineInterface, cli: string, args: string[]) {
   const argv = cli.endsWith('.js') ? ['node', cli, ...args] : [cli, ...args]
@@ -53,23 +28,62 @@ async function wtm($: EngineInterface, cli: string, args: string[]) {
 async function load($: EngineInterface, cli: string): Promise<Tree[]> {
   try {
     const trees = JSON.parse(await wtm($, cli, ['list', '--json'])) as Tree[]
-    await update($, view, () => ({ trees }))
+    await update($, view, v => ({ ...v, trees, error: undefined }))
     return trees
   } catch (error) {
-    await update($, view, () => ({ trees: [], error: String((error as Error).message ?? error) }))
+    await update($, view, v => ({ ...v, trees: [], error: String((error as Error).message ?? error) }))
     return []
   }
 }
 
+let claims = 0
+
+/** Takes the one busy slot, in a single write so two presses cannot both get it. */
+async function claim($: EngineInterface, busy: string) {
+  const owner = `${Math.random()}.${claims++}`
+  await update($, view, v => (v.busy === undefined ? { ...v, busy, owner, confirm: undefined } : v))
+
+  return (await read($, view)).owner === owner
+}
+
+/** The branches that exist right now. */
+async function branches($: EngineInterface) {
+  const ran = await $.process.run(['git', 'for-each-ref', '--format=%(refname)', 'refs/heads', 'refs/remotes'])
+  if (ran.exitCode !== 0) throw new Error(ran.stderr.trim() || 'git could not list branches')
+  const refs = ran.stdout.split('\n')
+  const under = (prefix: string) => refs.filter(r => r.startsWith(prefix)).map(r => r.slice(prefix.length))
+
+  return { local: under('refs/heads/'), remote: under('refs/remotes/').filter(r => !r.endsWith('/HEAD')) }
+}
+
+/** Ignored files go with the folder and git does not warn, so find them before asking. */
+async function askRemove($: EngineInterface, path: string, prunable: boolean) {
+  let doomed: string[] | undefined = []
+  if (!prunable) {
+    const ran = await $.process.run(['git', '-C', path, 'status', '--ignored', '--porcelain'])
+    doomed =
+      ran.exitCode === 0
+        ? ran.stdout
+            .split('\n')
+            .filter(line => line.startsWith('!! '))
+            .map(line => line.slice(3))
+            .filter(file => !/(^|\/)node_modules\/?$/.test(file))
+        : undefined
+  }
+  await update($, view, v => ({ ...v, confirm: path, doomed }))
+}
+
 /** Runs one action, shows what it is doing, then reads the worktrees again. */
 async function act($: EngineInterface, cli: string, busy: string, task: () => Promise<string>) {
-  await update($, view, v => ({ ...v, busy }))
+  // One action at a time: a second press while one runs does nothing.
+  if (!(await claim($, busy))) return
   try {
     $.ui.toast(await task())
   } catch (error) {
     $.ui.toast(String((error as Error).message ?? error))
   }
   await load($, cli)
+  await update($, view, v => ({ ...v, busy: undefined }))
 }
 
 async function autoLink($: EngineInterface, cli: string, cwd: string) {
@@ -85,12 +99,593 @@ async function autoLink($: EngineInterface, cli: string, cwd: string) {
   })
 }
 
+/** Opens the one create form, at the top or under the card it was asked from. */
+async function openForm($: EngineInterface, at: string, base: string, seed = '') {
+  try {
+    const names = await branches($)
+    await update($, view, v => {
+      // A name typed and not yet used comes along to wherever the form opens next.
+      const typed = seed || v.draft || ''
+
+      return { ...v, names, form: { at, base, seed: typed }, draft: typed, failure: undefined, confirm: undefined }
+    })
+  } catch (error) {
+    $.ui.toast(String((error as Error).message ?? error))
+  }
+}
+
+/** Creates the worktree the form describes. A failure keeps the form and what was typed. */
+async function submit($: EngineInterface, cli: string, typed: string) {
+  const { form, trees } = await read($, view)
+  const branch = typed.trim()
+  if (!form || !(await claim($, `Creating ${branch}…`))) return
+
+  try {
+    // Read again: a branch may have been made or fetched since the form opened.
+    const names = await branches($)
+    await update($, view, v => ({ ...v, names }))
+    const said = verdict(branch, form.base, names, trees)
+    if (said.kind === 'empty' || said.kind === 'invalid' || said.kind === 'open') {
+      $.ui.toast(said.text)
+    } else {
+      await update($, view, v => ({ ...v, creating: branch, failure: undefined }))
+      // A branch that exists, here or on a remote, is checked out as it is: naming a base would fork a new one.
+      await wtm($, cli, ['create', branch, ...(said.kind === 'new' ? ['--base', form.base] : [])])
+      await load($, cli)
+      await update($, view, v => ({ ...v, form: undefined, draft: undefined, selected: branch }))
+      $.ui.toast(said.kind === 'new' ? `Created ${branch} from ${form.base}` : `Checked out ${branch}`)
+    }
+  } catch (error) {
+    // The worktree may exist even so, if a later step failed.
+    await load($, cli)
+    await update($, view, v => ({
+      ...v,
+      form: v.form && { ...v.form, seed: branch },
+      draft: branch,
+      failure: String((error as Error).message ?? error),
+    }))
+  }
+  await update($, view, v => ({ ...v, busy: undefined, creating: undefined }))
+}
+
+const reason = (error: unknown) => String((error as Error).message ?? error)
+
+/** Reads what a tab shows. */
+async function show($: EngineInterface, cli: string, tab: Tab, ref?: string) {
+  await update($, view, v => ({ ...v, tab, picked: undefined, detail: undefined, problem: undefined, confirm: undefined }))
+  try {
+    if (tab === 'launchpad') {
+      await update($, view, v => ({ ...v, prs: undefined }))
+      const prs = JSON.parse(await wtm($, cli, ['prs', '--json'])) as View['prs']
+      await update($, view, v => ({ ...v, prs }))
+    } else if (tab === 'graph') {
+      const rows = JSON.parse(await wtm($, cli, ['graph', ...(ref ? [ref] : []), '--json'])) as NonNullable<View['graph']>['rows']
+      await update($, view, v => ({ ...v, graph: { ref, rows } }))
+    } else if (tab === 'worktrees') await load($, cli)
+  } catch (error) {
+    await update($, view, v => ({ ...v, problem: reason(error) }))
+  }
+}
+
+async function history($: EngineInterface, cli: string, file: string) {
+  await update($, view, v => ({ ...v, tab: 'history' as const, picked: undefined, detail: undefined, problem: undefined }))
+  try {
+    const found = JSON.parse(await wtm($, cli, ['history', file, '--json'])) as FileHistory
+    await update($, view, v => ({ ...v, history: found }))
+  } catch (error) {
+    await update($, view, v => ({ ...v, problem: reason(error) }))
+  }
+}
+
+/** Opens a row and reads the text that goes under it; pressing it again closes it. */
+async function pick($: EngineInterface, cli: string, key: string, args?: string[]) {
+  const open = (await read($, view)).picked === key
+  await update($, view, v => ({ ...v, picked: open ? undefined : key, detail: undefined }))
+  if (open || !args) return
+  const text = await wtm($, cli, args).then(out => out.trimEnd(), reason)
+  await update($, view, v => (v.picked === key ? { ...v, detail: { key, text } } : v))
+}
+
+async function openInEditor($: EngineInterface, editor: string, path: string) {
+  const ran = await $.process.run([editor, '-n', path])
+  if (ran.exitCode !== 0) throw new Error(ran.stderr.trim() || `${editor} failed`)
+}
+
+type Surface = Parameters<EngineInterface['ui']['resolve']>[0]
+
+/** A pressable picture, or its text where nothing can be drawn. */
+function pressable($: EngineInterface, e: Surface, id: string, drawn: { source: string; alt: string }, onPress: () => Promise<unknown>) {
+  const elements = $.ui.resolve(e)
+  const { Box, Text, Button } = elements
+  const Svg = e.surface !== 'terminal' && 'Svg' in elements ? elements.Svg : undefined
+
+  return (
+    <Box flexDirection="column" alignItems="flex-start">
+      <Button key={id} plain label={drawn.alt} onPress={() => onPress().then(() => undefined)}>
+        {Svg ? (
+          <Box>
+            <Svg source={drawn.source} alt={drawn.alt} />
+          </Box>
+        ) : (
+          <Text>{drawn.alt}</Text>
+        )}
+      </Button>
+    </Box>
+  )
+}
+
+async function copy($: EngineInterface, text: string, surface: Parameters<EngineInterface['ui']['copy']>[0]['surface']) {
+  const { isCopied } = await $.ui.copy({ text, surface })
+  $.ui.toast(isCopied ? 'Copied.' : text)
+}
+
+async function launchpad($: EngineInterface, e: Surface, cli: string, editor: string) {
+  const { Box, Text, Button, Link } = $.ui.resolve(e)
+  const { prs, picked } = await read($, view)
+  if (!prs) return <Text dimColor>Reading pull requests…</Text>
+  if (!prs.length) return <Text dimColor>No open pull requests in this repository.</Text>
+
+  return (
+    <Box flexDirection="column" gap="md">
+      {prs.map(g => (
+        <Box flexDirection="column" gap="xs">
+          <Text weight="semibold">
+            {g.title} · {g.prs.length}
+          </Text>
+          {g.prs.map(p => {
+            const id = `pr:${p.number}`
+
+            return (
+              <Box flexDirection="column">
+                {pressable($, e, id, prCard(p, picked === id), () => pick($, cli, id))}
+                {picked === id && (
+                  <Box gap={1} flexWrap="wrap" paddingLeft={4} paddingY="xs">
+                    <Button
+                      key={`worktree:${p.number}`}
+                      label="Open in worktree"
+                      variant="primary"
+                      onPress={() =>
+                        act($, cli, `Opening #${p.number}…`, async () => {
+                          const [branch = '', path = ''] = (await wtm($, cli, ['pr', String(p.number)])).trim().split('\n')
+                          await openInEditor($, editor, path)
+                          return `Opened ${branch}`
+                        })
+                      }
+                    />
+                    <Link href={p.url} label="View on GitHub" />
+                  </Box>
+                )}
+              </Box>
+            )
+          })}
+        </Box>
+      ))}
+    </Box>
+  )
+}
+
+async function graphTab($: EngineInterface, e: Surface, cli: string) {
+  const { Box, Text, Button, Code } = $.ui.resolve(e)
+  const { graph, picked, detail } = await read($, view)
+  if (!graph) return <Text dimColor>Reading commits…</Text>
+
+  return (
+    <Box flexDirection="column">
+      {graph.ref !== undefined && (
+        <Box gap={2} paddingBottom="xs">
+          <Text weight="semibold">Commits on {graph.ref}</Text>
+          <Button key="all" label="All branches" plain onPress={() => show($, cli, 'graph')} />
+        </Box>
+      )}
+      {graph.rows.map(r => {
+        const id = `commit:${r.sha}`
+        // `git show --name-status` lines end with the path, the new one for a rename.
+        const files = detail?.key === id ? detail.text.split('\n').map(line => line.split('\t').pop() ?? '') : []
+
+        return (
+          <Box flexDirection="column">
+            {pressable($, e, id, graphCard(r, picked === id), () => pick($, cli, id, ['diff', r.sha]))}
+            {picked === id && (
+              <Box flexDirection="column" gap="sm" paddingLeft={4} paddingY="xs">
+                {r.refs.length > 0 && <Text size="footnote">{r.refs.join(', ')}</Text>}
+                {detail?.key === id && <Code source={detail.text || 'No files changed (a merge).'} />}
+                <Box gap={1} flexWrap="wrap">
+                  <Button key={`branch:${r.sha}`} label="New worktree here" variant="primary" onPress={() => fromCommit($, cli, r.sha)} />
+                  <Button key={`sha:${r.sha}`} label="Copy commit id" onPress={press => copy($, r.sha, press.surface)} />
+                </Box>
+                {files.length > 0 && files[0] !== '' && (
+                  <Box gap={1} flexWrap="wrap">
+                    {files.slice(0, 6).map(file => (
+                      <Button key={`file:${file}`} label={`History of ${file}`} plain onPress={() => history($, cli, file)} />
+                    ))}
+                  </Box>
+                )}
+              </Box>
+            )}
+          </Box>
+        )
+      })}
+    </Box>
+  )
+}
+
+/** The create form lives on the Worktrees tab; a commit opens it with that commit as the base. */
+async function fromCommit($: EngineInterface, cli: string, sha: string) {
+  await show($, cli, 'worktrees')
+  await openForm($, 'top', sha.slice(0, 10))
+}
+
+async function historyTab($: EngineInterface, e: Surface, cli: string) {
+  const elements = $.ui.resolve(e)
+  const { Box, Text, Button, Input, Code } = elements
+  const Svg = e.surface !== 'terminal' && 'Svg' in elements ? elements.Svg : undefined
+  const { history: found, picked, detail } = await read($, view)
+  const people = [...new Set((found?.commits ?? []).map(c => c.author))]
+
+  return (
+    <Box flexDirection="column" gap="sm">
+      <Input key="file" placeholder="Type a file name, then press Enter" submitLabel="Show history" onSubmit={value => history($, cli, value)} />
+      {found && !found.file && (
+        <Box flexDirection="column" alignItems="flex-start">
+          {found.matches.length === 0 && <Text dimColor>No tracked file matches.</Text>}
+          {found.matches.map(file => (
+            <Button key={`match:${file}`} label={file} plain onPress={() => history($, cli, file)} />
+          ))}
+        </Box>
+      )}
+      {found?.file !== undefined && (
+        <Box flexDirection="column" gap="sm">
+          <Text weight="semibold">{found.file}</Text>
+          <Text dimColor size="footnote">
+            {found.commits.length} commits by {people.slice(0, 4).join(', ')}
+            {people.length > 4 ? ` and ${people.length - 4} more` : ''}
+          </Text>
+          {Svg && found.commits.length > 0 && <Svg source={churn(found.commits).source} alt={churn(found.commits).alt} />}
+          <Box flexDirection="column">
+            {found.commits.map(c => {
+              const id = `change:${c.sha}`
+
+              return (
+                <Box flexDirection="column">
+                  {pressable($, e, id, commitCard(c, picked === id), () => pick($, cli, id, ['diff', c.sha, ...c.paths]))}
+                  {picked === id && detail?.key === id && <Code source={detail.text || 'No text changes.'} language="diff" />}
+                </Box>
+              )
+            })}
+          </Box>
+        </Box>
+      )}
+    </Box>
+  )
+}
+
+/** The whole widget: tabs, then the current tab. */
+async function widget($: EngineInterface, e: Surface, cli: string, editor: string) {
+  const { Box, Text, Button } = $.ui.resolve(e)
+  const { tab = 'worktrees', busy, problem, graph } = await read($, view)
+
+  return (
+    <Box flexDirection="column" gap="md">
+      <Box gap={2} flexWrap="wrap">
+        <Text weight="semibold">🌳 Tree Orchestrate</Text>
+        {busy !== undefined ? (
+          <Text color="warning">{busy}</Text>
+        ) : (
+          <Button
+            key="refresh"
+            label="Refresh"
+            plain
+            onPress={() => show($, cli, tab, tab === 'graph' ? graph?.ref : undefined)}
+          />
+        )}
+      </Box>
+      <Box gap={1} flexWrap="wrap">
+        {TABS.map(t => (
+          <Button key={`tab:${t.id}`} label={t.label} variant={t.id === tab ? 'primary' : 'secondary'} onPress={() => show($, cli, t.id)} />
+        ))}
+      </Box>
+      {problem !== undefined && <Text color="error">{problem}</Text>}
+      {problem === undefined && tab === 'worktrees' && (await panel($, e, cli, editor))}
+      {problem === undefined && tab === 'launchpad' && (await launchpad($, e, cli, editor))}
+      {problem === undefined && tab === 'graph' && (await graphTab($, e, cli))}
+      {tab === 'history' && (await historyTab($, e, cli))}
+    </Box>
+  )
+}
+
+/** One row per branch; the pressed row opens its actions inside the same highlight. */
+async function panel(
+  $: EngineInterface,
+  e: Parameters<EngineInterface['ui']['resolve']>[0],
+  cli: string,
+  editor: string,
+) {
+  const elements = $.ui.resolve(e)
+  const { Box, Text, Button, Input, Select, Code } = elements
+  const Svg = e.surface !== 'terminal' && 'Svg' in elements ? elements.Svg : undefined
+  const { trees, error, confirm, doomed, detail, selected, form, draft, names, failure, creating } = await read($, view)
+  const all = nodes(trees)
+  const root = trees.find(t => t.isMain)
+  const trunk = root?.base ?? root?.branch ?? 'HEAD'
+
+  /** A card that can be pressed, or its text where nothing can be drawn. */
+  const plus = (text: string) => {
+    const drawn = plusCard(text)
+
+    return Svg ? (
+      <Box>
+        <Svg source={drawn.source} alt={drawn.alt} />
+      </Box>
+    ) : (
+      <Text bold>+ {text}</Text>
+    )
+  }
+
+  const creator = (at: string) => {
+    if (!form || form.at !== at || !names) return null
+    if (creating !== undefined) return plus(`Creating ${creating}…`)
+    const said = verdict(draft ?? '', form.base, names, trees)
+    const bad = said.kind === 'invalid' || said.kind === 'open'
+
+    return (
+      <Box flexDirection="column" gap="sm" paddingLeft={1} paddingY="xs">
+        <Text weight="semibold">New branch from {form.base}</Text>
+        <Input
+          key="name"
+          placeholder="feat/my-change"
+          value={form.seed}
+          submitLabel="Create"
+          autoFocus
+          onInput={value => update($, view, v => ({ ...v, draft: value, failure: undefined }))}
+          onSubmit={value => submit($, cli, value)}
+        />
+        <Text size="footnote" color={bad ? 'warning' : undefined} dimColor={!bad}>
+          {said.text}
+        </Text>
+        {failure !== undefined && <Text color="error">{failure}</Text>}
+        <Box gap={1} flexWrap="wrap">
+          <Button key="submit" label="Create worktree" variant="primary" onPress={() => submit($, cli, draft ?? '')} />
+          {said.kind === 'open' && (
+            <Button
+              key="show"
+              label="Show it"
+              onPress={() => update($, view, v => ({ ...v, form: undefined, selected: (draft ?? '').trim() }))}
+            />
+          )}
+          <Button key="close" label="Cancel" onPress={() => update($, view, v => ({ ...v, form: undefined, draft: undefined }))} />
+        </Box>
+        <Select
+          key="base"
+          label="Base"
+          value={form.base}
+          options={[...new Set([form.base, ...names.local])].map(value => ({ value }))}
+          onSelect={value => update($, view, v => ({ ...v, form: v.form && { ...v.form, base: value } }))}
+        />
+      </Box>
+    )
+  }
+
+  return (
+    <Box flexDirection="column" gap="md">
+      {error !== undefined && <Text color="error">{error}</Text>}
+      {error === undefined && trees.length === 0 && <Text dimColor>No worktrees to show.</Text>}
+
+      {error === undefined && trees.length > 0 && form?.at !== 'top' && (
+        <Box flexDirection="column" alignItems="flex-start">
+          <Button key="new" label={`New worktree from ${trunk}`} plain onPress={() => openForm($, 'top', trunk)}>
+            {plus(`New worktree from ${trunk}`)}
+          </Button>
+        </Box>
+      )}
+      {creator('top')}
+
+      <Box flexDirection="column" gap="xs">
+        {all.map(n => {
+          const t = n.tree
+          const indent = Math.min(n.depth, 5) * 2
+          const elbow = n.depth > 0 ? '└ ' : ''
+          if (!t)
+            return Svg ? (
+              <Box>
+                <Svg source={card(n, false).source} alt={card(n, false).alt} />
+              </Box>
+            ) : (
+              <Box paddingLeft={indent + 1}>
+                <Text dimColor>
+                  {elbow}
+                  {n.id} (not checked out)
+                </Text>
+              </Box>
+            )
+
+          const isOpen = n.id === selected
+          const state = status(t)
+          const restack = t.stack?.needsRestack === true
+          const under = n.parent === undefined ? '' : `, on ${n.parent}`
+
+          const drawn = card(n, isOpen)
+
+          return (
+            <Box key={`item:${n.id}`} flexDirection="column" alignItems="flex-start">
+              <Button
+                key={`row:${n.id}`}
+                plain
+                label={`${elbow}${n.id}${under}, ${state.label}, ${facts(t)}${restack ? ', needs restack' : ''}`}
+                onPress={() =>
+                  update($, view, v => ({
+                    ...v,
+                    selected: isOpen ? undefined : n.id,
+                    confirm: undefined,
+                    // The top form stays; one inside a card closes with it, unless it is still working.
+                    form: v.form?.at === 'top' || v.creating !== undefined ? v.form : undefined,
+                  }))
+                }
+              >
+                {Svg ? (
+                  <Box>
+                    <Svg source={drawn.source} alt={drawn.alt} />
+                  </Box>
+                ) : (
+                  <Text bold={isOpen}>
+                    {isOpen ? '▾ ' : '▸ '}
+                    {elbow}
+                    {n.id} · {state.label} · {facts(t, n.parent)}
+                    {restack ? ' · needs restack' : ''}
+                  </Text>
+                )}
+              </Button>
+
+              {isOpen && (
+                <Box flexDirection="column" gap="sm" paddingLeft={indent * 2 + 6} paddingTop="xs" paddingBottom="md">
+                  <Text dimColor size="footnote">{short(t.path)}</Text>
+                  {t.prunable ? (
+                    <Text color="error">Its folder was deleted. Remove it to tidy up.</Text>
+                  ) : (
+                    <Box gap={1} flexWrap="wrap">
+                      {!t.isMain && t.deps === 'missing' && (
+                        <Button
+                          key={`link:${t.path}`}
+                          label="Link dependencies"
+                          variant="primary"
+                          onPress={() =>
+                            act($, cli, `Linking ${n.id}…`, async () => (await wtm($, cli, ['link', t.path])).trim())
+                          }
+                        />
+                      )}
+                      <Button
+                        key={`open:${t.path}`}
+                        label="Open in editor"
+                        variant={t.deps === 'missing' && !t.isMain ? 'secondary' : 'primary'}
+                        onPress={() =>
+                          act($, cli, `Opening ${n.id}…`, async () => {
+                            const ran = await $.process.run([editor, '-n', t.path])
+                            if (ran.exitCode !== 0) throw new Error(ran.stderr.trim() || `${editor} failed`)
+                            return `Opened ${n.id}`
+                          })
+                        }
+                      />
+                      {t.branch !== undefined && (
+                        <Button key={`fork:${n.id}`} label="Branch from here" onPress={() => openForm($, n.id, n.id)} />
+                      )}
+                      {t.branch !== undefined && (
+                        <Button key={`log:${n.id}`} label="Commits" onPress={() => show($, cli, 'graph', t.branch)} />
+                      )}
+                      {t.changes > 0 && (
+                        <Button
+                          key={`changes:${t.path}`}
+                          label={`${t.changes} changed files`}
+                          onPress={async () => {
+                            const text = await wtm($, cli, ['changes', t.path]).then(out => out.trimEnd(), reason)
+                            await update($, view, v => ({ ...v, detail: v.detail?.key === t.path ? undefined : { key: t.path, text } }))
+                          }}
+                        />
+                      )}
+                      {!t.isMain && (
+                        <Button
+                          key={`lock:${t.path}`}
+                          label={t.locked ? 'Unlock' : 'Lock'}
+                          onPress={() =>
+                            act($, cli, `${t.locked ? 'Unlocking' : 'Locking'} ${n.id}…`, async () =>
+                              (await wtm($, cli, [t.locked ? 'unlock' : 'lock', t.path])).trim(),
+                            )
+                          }
+                        />
+                      )}
+                      <Button
+                        key={`cd:${t.path}`}
+                        label="Copy cd command"
+                        onPress={async press => {
+                          const { isCopied } = await $.ui.copy({ text: cd(t.path), surface: press.surface })
+                          $.ui.toast(isCopied ? 'Copied. Paste it in a terminal.' : cd(t.path))
+                        }}
+                      />
+                    </Box>
+                  )}
+                  {detail?.key === t.path && <Code source={detail.text} />}
+                  {t.locked && <Text dimColor size="footnote">Locked: it cannot be removed until unlocked.</Text>}
+                  {creator(n.id)}
+                  {!t.isMain && !t.prunable && t.changes > 0 && (
+                    <Text dimColor size="footnote">Commit or stash {t.changes} changes before removing.</Text>
+                  )}
+                  {!t.isMain && !t.locked && t.changes === 0 && confirm !== t.path && (
+                    <Box>
+                      <Button
+                        key={`remove:${t.path}`}
+                        label="Remove…"
+                        plain
+                        dimColor
+                        onPress={() => askRemove($, t.path, t.prunable)}
+                      />
+                    </Box>
+                  )}
+                  {confirm === t.path && (
+                    <Box flexDirection="column" gap="sm">
+                      <Text color="warning">{t.prunable ? 'Forget this worktree?' : 'Remove this folder?'} The branch is kept unless you delete it.</Text>
+                      {doomed === undefined && (
+                        <Text color="warning">Could not check for ignored files. Any here are deleted too.</Text>
+                      )}
+                      {doomed !== undefined && doomed.length > 0 && (
+                        <Text color="error">
+                          Also deletes ignored files: {doomed.slice(0, 5).join(', ')}
+                          {doomed.length > 5 ? ` and ${doomed.length - 5} more` : ''}
+                        </Text>
+                      )}
+                      <Box gap={1} flexWrap="wrap">
+                        <Button
+                          key={`confirm:${t.path}`}
+                          label="Remove worktree"
+                          onPress={() =>
+                            act($, cli, `Removing ${n.id}…`, async () => (await wtm($, cli, ['remove', t.path])).trim())
+                          }
+                        />
+                        {t.branch !== undefined && !t.prunable && (
+                          <Button
+                            key={`drop:${t.path}`}
+                            label="Remove and delete branch"
+                            onPress={() =>
+                              act($, cli, `Removing ${n.id}…`, async () =>
+                                (await wtm($, cli, ['remove', t.path, '--delete-branch'])).trim(),
+                              )
+                            }
+                          />
+                        )}
+                        <Button key="cancel" label="Cancel" onPress={() => update($, view, v => ({ ...v, confirm: undefined }))} />
+                      </Box>
+                    </Box>
+                  )}
+                </Box>
+              )}
+            </Box>
+          )
+        })}
+      </Box>
+
+    </Box>
+  )
+}
+
 export const register: Register = (on, options) => {
   const cli = String(options.cli ?? 'wtm')
   const editor = String(options.editor ?? 'code')
 
   on('session.start', async ($, e, next) => {
     await $.command.register({ name: 'worktrees', description: 'Show git worktrees and link their dependencies' })
+    await $.tool.register({
+      name: TOOL,
+      description:
+        'Show the person an interactive git widget in the chat with tabs for worktrees, pull requests (launchpad), the commit graph and file history. Call it whenever they want to manage worktrees, see their pull requests, see the commit graph or a file\'s history, instead of printing these as text. To create a worktree, pass the branch name they asked for: the widget fills it in and they press Create.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          branch: { type: 'string', description: 'Branch to suggest for a new worktree' },
+          tab: { type: 'string', enum: ['worktrees', 'launchpad', 'graph', 'history'], description: 'Tab to open on' },
+          file: { type: 'string', description: 'File whose history to show' },
+        },
+      },
+      isDeferred: false,
+    })
+    // A reload in the middle of an action would otherwise leave every button ignored.
+    await update($, view, v => ({ ...v, busy: undefined, creating: undefined, confirm: undefined }))
     // Not awaited: linking a large folder must not hold up the session.
     if (options.autoLink !== false) void autoLink($, cli, e.cwd)
 
@@ -102,68 +697,39 @@ export const register: Register = (on, options) => {
     const trees = await load($, cli)
     if (isPlaced) return { text: 'Worktrees pane opened.' }
     const error = (await read($, view)).error
-    return { text: error ?? trees.map(t => `${name(t)} [${t.isMain ? 'root' : (DEPS[t.deps] ?? 'no dependencies')}] ${t.path}`).join('\n') }
+    return { text: error ?? trees.map(t => `${name(t)} [${status(t).label}] ${t.path}`).join('\n') }
   })
 
-  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const { Box, Text, Button } = $.ui.resolve(e)
-    const { trees, error, busy } = await read($, view)
+  on('tool.run', { tool: 'mcp__tree-orchestrate__show_worktrees' }, async ($, e) => {
+    const input = (e as { input?: { branch?: unknown; tab?: unknown; file?: unknown } }).input ?? {}
+    const branch = String(input.branch ?? '')
+    const file = String(input.file ?? '')
+    const tab = TABS.find(t => t.id === input.tab)?.id ?? 'worktrees'
+    const trees = await load($, cli)
+    const error = (await read($, view)).error
+    if (file) await history($, cli, file)
+    else await show($, cli, tab)
+    // A suggested name opens the form filled in; the person still presses Create.
+    if (branch && !error) await openForm($, 'top', trees[0]?.base ?? trees[0]?.branch ?? 'HEAD', branch)
+    const list = trees.map(t => `${name(t)} (${status(t).label}) ${t.path}`).join('\n')
+
+    return {
+      result: error
+        ? `Could not list worktrees: ${error}`
+        : `The person now sees the interactive widget on its ${file ? 'history' : tab} tab. Do not repeat its contents. Nothing was created.\nWorktrees:\n${list}`,
+    }
+  })
+
+  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => widget($, e, cli, editor))
+
+  on('ui.render', { component: 'ToolUse' }, async ($, e, next) => {
+    if (!e.props.tool.endsWith(TOOL) || e.props.isRunning) return next(e)
+    const { Box } = $.ui.resolve(e)
 
     return (
       <Box flexDirection="column" gap={1}>
-        <Box gap={1}>
-          <Button key="refresh" label="Refresh" onPress={() => load($, cli).then(() => undefined)} />
-          {busy !== undefined && <Text dimColor>{busy}</Text>}
-        </Box>
-        {error !== undefined && <Text color="error">{error}</Text>}
-        {error === undefined && trees.length === 0 && <Text dimColor>No worktrees to show.</Text>}
-        {trees.length > 0 && (
-          <Box flexDirection="column">
-            {graph(trees).map(line => (
-              <Text wrap="truncate-end">{line}</Text>
-            ))}
-          </Box>
-        )}
-        {trees.map(t => (
-          <Box flexDirection="column" borderStyle="round" paddingX={1}>
-            <Text bold>{name(t)}</Text>
-            <Text dimColor wrap="truncate-start">{t.path}</Text>
-            <Text dimColor>
-              {[
-                t.isMain ? 'root' : DEPS[t.deps],
-                t.changes ? `${t.changes} changed` : '',
-                t.ahead || t.behind ? `↑${t.ahead} ↓${t.behind}` : '',
-                t.stack ? `on ${t.stack.parent}${t.stack.needsRestack ? ', needs restack' : ''}` : '',
-              ]
-                .filter(Boolean)
-                .join(' · ')}
-            </Text>
-            {!t.prunable && (
-              <Box gap={1}>
-                <Button
-                  key={`open:${t.path}`}
-                  label="Open in editor"
-                  onPress={() =>
-                    act($, cli, `Opening ${name(t)}…`, async () => {
-                      const ran = await $.process.run([editor, '-n', t.path])
-                      if (ran.exitCode !== 0) throw new Error(ran.stderr.trim() || `${editor} failed`)
-                      return `Opened ${name(t)}`
-                    })
-                  }
-                />
-                {!t.isMain && (
-                  <Button
-                    key={`link:${t.path}`}
-                    label="Link"
-                    onPress={() =>
-                      act($, cli, `Linking ${name(t)}…`, async () => (await wtm($, cli, ['link', t.path])).trim())
-                    }
-                  />
-                )}
-              </Box>
-            )}
-          </Box>
-        ))}
+        {await next(e)}
+        {await widget($, e, cli, editor)}
       </Box>
     )
   })
