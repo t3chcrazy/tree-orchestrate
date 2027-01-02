@@ -16,6 +16,8 @@ const PANE = {
   props: { title: 'Worktrees', isFocused: false, bodyColumns: 60, placement: 'dock', scroll: { offset: 0, bodyRows: 40 }, view: {} },
 } as const
 
+const FOUND = [{ path: '/w/b', branch: 'b', head: 'abc1234', reason: 'Changes are already in main', blockers: [], alsoDeletes: [], ready: true }]
+
 function engine(on: Parameters<Parameters<typeof test>[1]>[1], ran: string[], failure?: string) {
   on('command.register', () => ({ value: { command: 'worktrees' } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
@@ -39,6 +41,10 @@ function engine(on: Parameters<Parameters<typeof test>[1]>[1], ran: string[], fa
       prs: [{ title: 'Needs your review', prs: [{ number: 7, title: 'Add thing', branch: 'thing', url: 'https://example.com/7', author: 'sam', draft: false, checks: 'fail', conflicts: false, review: '', added: 3, removed: 1 }] }],
       graph: [{ sha: 'abcdef1234567', subject: 'first', author: 'sam', when: '2 days ago', refs: ['main'], lane: 0, through: [], from: [], to: [] }],
       history: { file: 'src/a.ts', matches: [], commits: [{ sha: 'abcdef1234567', subject: 'first', author: 'sam', when: 'now', added: 4, removed: 0, paths: ['src/a.ts'] }] },
+    }
+    if (e.argv[1] === 'clean') {
+      const done = e.argv.includes('--yes')
+      return { value: { exitCode: 0, stdout: JSON.stringify(done ? [{ path: '/w/b', branch: 'b', head: 'abc1234', branchDeleted: true }] : FOUND), stderr: '' } }
     }
     if (e.argv[1] === 'diff') return { value: { exitCode: 0, stdout: e.argv.length > 3 ? '+added line' : 'M\tsrc/a.ts', stderr: '' } }
     if (e.argv[1] === 'pr') return { value: { exitCode: 0, stdout: 'thing\n/w/thing\n', stderr: '' } }
@@ -87,7 +93,7 @@ test('a button is never wider than its card, and a deleted folder can be removed
   engine(on, ran)
   await $.command.run({ command: 'worktrees' })
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
-  expect((await ui.find({ key: 'item:b' }))?.props.alignItems).toBe('flex-start')
+  expect((await ui.find({ key: 'tile:b' }))?.props.alignItems).toBe('flex-start')
   await ui.press({ key: 'row:gone' })
   await ui.press({ key: 'remove:/w/gone' })
   await ui.press({ key: 'confirm:/w/gone' })
@@ -153,7 +159,7 @@ test('the chat widget draws the tree, creates from the selected branch, and conf
   expect(ran).not.toContain('wtm remove /w/b')
   await ui.press({ key: 'remove:/w/b' })
   await ui.press({ key: 'confirm:/w/b' })
-  expect(ran).toContain('wtm remove /w/b')
+  expect(ran).toContain('wtm remove /w/b --discard-ignored')
   // A row without dependencies offers to link them.
   await ui.press({ key: 'row:a' })
   await ui.press({ key: 'link:/r/.claude/worktrees/a' })
@@ -200,4 +206,19 @@ test('the tabs show pull requests, the graph and file history, and lead into wor
   expect(ran).toContain('wtm pr 7')
   expect(ran).toContain('code -n /w/thing')
   expect(ran).toContain('wtm history src/a.ts --json')
+})
+
+test('merged worktrees are reviewed, removed on request, and can be brought back', async ($, on) => {
+  const ran: string[] = []
+  engine(on, ran)
+  await $.command.run({ command: 'worktrees' })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(ran.some(c => c.includes('--yes'))).toBe(false)
+  await ui.press({ key: 'review' })
+  await ui.press({ key: 'clean' })
+  expect(ran).toContain('wtm clean /w/b --yes --json')
+  await ui.press({ key: 'undo:/w/b' })
+  expect(ran).toContain('git branch b abc1234')
+  expect(ran).toContain('wtm create b --path /w/b')
+  await ui.unmount()
 })

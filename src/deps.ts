@@ -13,6 +13,8 @@ export interface Config {
   /** Files to copy from the root. `*` matches within one path segment. */
   copy: string[];
   method: Method;
+  /** Ignored files that can be deleted with a worktree without asking. */
+  disposable: string[];
 }
 
 export interface Item {
@@ -218,6 +220,25 @@ export async function editedCopies(root: string, tree: string): Promise<string[]
     if (mine !== undefined && mine !== (await read(join(root, path)))) edited.push(path);
   }
   return edited;
+}
+
+/** Ignored files in a worktree that exist nowhere else, so removing it would lose them. */
+export async function ignoredFiles(root: string, tree: string, config: Config): Promise<string[]> {
+  const out = await git(tree, 'status', '--porcelain', '-z', '--ignored', '--untracked-files=normal');
+  const ours = new Set((await readState(tree)).map((i) => i.path));
+  const edited = new Set(await editedCopies(root, tree));
+  const skip = [...config.link, ...config.disposable];
+  const found: string[] = [];
+  for (const entry of out.split('\0')) {
+    if (!entry.startsWith('!! ')) continue;
+    const rel = entry.slice(3).replace(/\/$/, '');
+    if (skip.some((p) => matches(rel, p)) || (ours.has(rel) && !edited.has(rel))) continue;
+    // A copy that still matches the root's file is not lost with the worktree.
+    const mine = await read(join(tree, rel));
+    if (mine !== undefined && mine === (await read(join(root, rel)))) continue;
+    found.push(rel);
+  }
+  return found;
 }
 
 /** Removes what `link` added. Edited copies are kept unless `force` is set. */

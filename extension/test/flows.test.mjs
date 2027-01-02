@@ -16,6 +16,8 @@ const posted = [];
 const opened = [];
 let receive;
 let configured = {};
+const terminals = [];
+const bar = { show() {}, hide() {}, dispose() {} };
 
 const answer = async (...args) => {
   assert.ok(answers.length, `unexpected prompt: ${JSON.stringify(args[0])}`);
@@ -26,6 +28,8 @@ const disposable = () => ({ dispose() {} });
 const vscode = {
   Uri: { file: (fsPath) => ({ fsPath, scheme: 'file' }), joinPath: (base, ...parts) => ({ fsPath: join(base.fsPath, ...parts) }) },
   ProgressLocation: { Notification: 15 },
+  StatusBarAlignment: { Left: 1 },
+  env: { openExternal: async (u) => void opened.push(['external', u]), clipboard: { writeText: async () => {} } },
   workspace: {
     workspaceFolders: [{ uri: { fsPath: root, scheme: 'file' } }],
     getWorkspaceFolder: () => undefined,
@@ -36,6 +40,8 @@ const vscode = {
     }),
   },
   window: {
+    createStatusBarItem: () => bar,
+    createTerminal: (options) => (terminals.push(options), { show() {} }),
     showQuickPick: answer,
     showInputBox: answer,
     showWarningMessage: answer,
@@ -144,5 +150,19 @@ test('the other tabs read commits, file history and diffs, and report a bad requ
   await receive({ command: 'lock', path: outside });
   assert.equal(posted.at(-1).trees.find((t) => t.path === outside).locked, true);
   await receive({ command: 'unlock', path: outside });
+  assert.deepEqual(errors, []);
+});
+
+test('each worktree has a picture, a terminal on its own port, and merged ones can be cleaned and undone', async () => {
+  await send('tab', undefined);
+  await receive({ command: 'tab', tab: 'worktrees' });
+  assert.match(posted.at(-1).looks[outside].art, /<svg/);
+  await send('terminal', outside);
+  assert.match(terminals.at(-1).env.PORT, /^1\d{4}$/);
+  // A worktree with no commits of its own waits a day before it is offered.
+  const waiting = posted.at(-1).found.find((c) => c.path === outside);
+  assert.deepEqual(waiting.blockers, ['used recently']);
+  await receive({ command: 'clean', paths: [outside] });
+  assert.ok(existsSync(outside));
   assert.deepEqual(errors, []);
 });

@@ -8,7 +8,8 @@ export async function exec(cmd: string, args: string[], cwd: string): Promise<st
   return stdout;
 }
 
-export const git = (cwd: string, ...args: string[]) => exec('git', args, cwd);
+// Without optional locks a `status` never rewrites the index under an agent that is working.
+export const git = (cwd: string, ...args: string[]) => exec('git', ['--no-optional-locks', ...args], cwd);
 
 /** True when the git command exits 0. */
 export const gitOk = (cwd: string, ...args: string[]) =>

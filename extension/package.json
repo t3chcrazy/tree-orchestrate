@@ -52,7 +52,7 @@
       },
       {
         "command": "treeOrchestrate.open",
-        "title": "Open Worktree",
+        "title": "Switch Worktree",
         "category": "Tree Orchestrate"
       },
       {
@@ -132,9 +132,32 @@
           "default": true,
           "scope": "resource",
           "markdownDescription": "Link dependencies when a worktree without them is opened."
+        },
+        "treeOrchestrate.disposable": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "dist",
+            ".next",
+            "coverage",
+            ".turbo",
+            "__pycache__",
+            ".DS_Store"
+          ],
+          "scope": "resource",
+          "markdownDescription": "Ignored files and folders that can be deleted with a worktree without asking."
         }
       }
-    }
+    },
+    "keybindings": [
+      {
+        "command": "treeOrchestrate.open",
+        "key": "ctrl+alt+shift+w",
+        "mac": "cmd+alt+shift+w"
+      }
+    ]
   },
   "scripts": {
     "check": "tsc",
