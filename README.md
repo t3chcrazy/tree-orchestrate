@@ -121,7 +121,8 @@ a team, add `.tree-orchestrate.json` to the root of your project. These are the 
   "worktreeDir": "../{repo}.worktrees",
   "link": ["node_modules"],
   "copy": [".env*"],
-  "method": "auto"
+  "method": "auto",
+  "disposable": ["dist", ".next", "coverage", ".turbo", "__pycache__", ".DS_Store"]
 }
 ```
 
@@ -129,6 +130,7 @@ a team, add `.tree-orchestrate.json` to the root of your project. These are the 
 - `link`: folders to reuse from the root.
 - `copy`: files to copy from the root.
 - `method`: `auto` (recommended), `symlink` or `clone`.
+- `disposable`: ignored files that can be deleted with a worktree without asking.
 
 ## AI agent add-ons
 
@@ -156,6 +158,36 @@ Found a bug or have an idea? [Open an issue](https://github.com/t3chcrazy/tree-o
 
 `npm test` runs the core tests, `npm test` in `extension/` runs the extension tests, and
 `claude plugin test claude-mod` runs the mod tests.
+
+## Everyday flow
+
+| You want to | VS Code | Command line |
+|---|---|---|
+| Start a task | **+** | `wtm go -c fix-login` |
+| Switch | `Cmd+Alt+Shift+W` (`Ctrl+Alt+Shift+W` elsewhere) or the branch name in the status bar | `wtm go log` |
+| Run a second dev server | **Terminal with own port** | `wtm run -- npm run dev` |
+| See what needs you | The grove: one tree per worktree | `wtm list` |
+| Clear out merged work | **Ready to clean up**, then **Undo** if needed | `wtm clean`, then `wtm clean --yes` |
+
+**The grove.** A sapling has no commits yet, a fuller tree has more, amber buds are uncommitted
+files, autumn leaves mean the work is merged, a drooping tree needs linking or an install, a fence
+means locked and a stump means the folder is gone.
+
+**Clean up** offers only worktrees whose changes are already in the trunk, including squash merges.
+It keeps anything with uncommitted changes, a lock, or a running process, and lists ignored files
+(such as a local database) before they can be deleted. On the command line,
+`wtm clean` prints the `git branch` command that brings a branch back.
+
+**Own ports.** Each worktree gets a port between 10000 and 19999 and keeps it. It is passed as
+`PORT`; for tools that ignore it, write `{port}`: `wtm run -- vite --port {port}`.
+
+**`wtm go` changing folder** needs one line in your shell profile:
+
+```bash
+eval "$(wtm shell-init zsh)"
+```
+
+Use `bash` in place of `zsh` if that is your shell. For fish: `wtm shell-init fish | source`.
 
 ## Beyond worktrees
 

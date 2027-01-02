@@ -1,12 +1,21 @@
 body { padding: 8px 10px; font-family: var(--vscode-font-family); font-size: var(--vscode-font-size); color: var(--vscode-foreground); }
 svg { display: block; width: 100%; margin-bottom: 8px; }
-svg:not(.lanes) line, svg:not(.lanes) path { stroke: var(--vscode-descriptionForeground); stroke-width: 1.5; fill: none; opacity: .6; }
-svg:not(.lanes) circle { fill: var(--vscode-textLink-foreground); }
-svg circle.ghost { fill: var(--vscode-sideBar-background); stroke: var(--vscode-descriptionForeground); }
-svg text { fill: var(--vscode-foreground); font-size: 12px; }
-svg text.warn { fill: var(--vscode-editorWarning-foreground); }
 .card { border: 1px solid var(--vscode-widget-border, rgba(128,128,128,.35)); border-radius: 6px; padding: 8px; margin-bottom: 8px; }
-.card.current { border-color: var(--vscode-focusBorder); }
+.card { border-left: 4px solid transparent; }
+.card.chosen { border-color: var(--vscode-focusBorder); }
+.grove { display: grid; grid-template-columns: repeat(auto-fill, 112px); justify-content: center; gap: 6px; margin-bottom: 10px; }
+button.tile { width: 112px; height: 132px; padding: 0; background: transparent; border-radius: 12px; }
+button.tile img { display: block; width: 112px; height: 132px; transform-origin: 50% 70%; }
+button.tile:hover img, button.tile:focus-visible img { animation: sway .9s ease-in-out; }
+button.tile.chosen { outline: 2px solid var(--vscode-focusBorder); }
+@keyframes sway { 25% { transform: rotate(-2.5deg); } 70% { transform: rotate(2deg); } }
+@media (prefers-reduced-motion: reduce) { button.tile img { animation: none !important; } }
+button.banner { display: block; width: 100%; text-align: left; padding: 7px 10px; margin-bottom: 8px; font-size: 1em; font-weight: 600; }
+.pick { display: flex; gap: 6px; align-items: flex-start; padding: 5px 2px; cursor: pointer; }
+.pick input { width: auto; margin: 3px 0 0; }
+.pick.blocked { opacity: .6; cursor: default; }
+.meta.warn { color: var(--vscode-editorWarning-foreground); }
+button:disabled { opacity: .5; cursor: default; }
 .title { font-weight: 600; overflow-wrap: anywhere; }
 .path, .meta { color: var(--vscode-descriptionForeground); font-size: .9em; overflow-wrap: anywhere; margin-top: 2px; }
 .badges { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }

@@ -11,7 +11,22 @@ export type Tree = {
   behind: number
   deps: string
   stack?: { parent: string; needsRestack: boolean }
+  port?: number
+  live?: boolean
 }
+
+/** A worktree whose work is merged, as `wtm clean --json` describes it. */
+export type Candidate = {
+  path: string
+  branch?: string
+  head: string
+  reason: string
+  blockers: string[]
+  alsoDeletes: string[]
+  ready: boolean
+}
+
+export type Removed = { path: string; branch?: string; head: string; branchDeleted: boolean; error?: string }
 
 export type GraphRow = {
   sha: string
@@ -65,6 +80,12 @@ export type View = {
   /** Why the current tab could not be read. */
   problem?: string
   trees: Tree[]
+  found?: Candidate[]
+  /** The clean-up list is open. */
+  reviewing?: boolean
+  /** Ticks the person changed, by path. */
+  ticks?: Record<string, boolean>
+  cleaned?: Removed[]
   error?: string
   busy?: string
   /** Which press holds `busy`. */

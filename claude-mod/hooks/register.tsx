@@ -1,8 +1,9 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { FileHistory, Tab, Tree, View } from '../types'
-import { card, plusCard } from './picture'
+import type { Candidate, FileHistory, Removed, Tab, Tree, View } from '../types'
+import { drawing } from './art'
+import { plusCard } from './picture'
 import { cd, facts, name, nodes, short, status, verdict } from './tree'
 import { churn, commitCard, graphCard, prCard } from './views'
 
@@ -21,14 +22,26 @@ const view = atom({ plugin: 'tree-orchestrate', key: 'view' } as const, { trees:
 async function wtm($: EngineInterface, cli: string, args: string[]) {
   const argv = cli.endsWith('.js') ? ['node', cli, ...args] : [cli, ...args]
   const ran = await $.process.run(argv, { timeoutMs: 600_000 })
-  if (ran.exitCode !== 0) throw new Error(ran.stderr.trim() || `${cli} exited ${ran.exitCode}`)
+  // `clean` exits 1 when one removal fails and still reports every one.
+  if (ran.exitCode !== 0 && !(args[0] === 'clean' && ran.stdout)) {
+    const said = ran.stderr.trim()
+    throw new Error(/Unknown (command|option)/.test(said) ? 'Update wtm: this mod needs a newer version.' : said || `${cli} exited ${ran.exitCode}`)
+  }
   return ran.stdout
+}
+
+/** Merged worktrees. An older wtm, or a repository with no trunk, simply offers none. */
+async function scan($: EngineInterface, cli: string): Promise<Candidate[]> {
+  const found = await wtm($, cli, ['clean', '--json']).then(out => JSON.parse(out) as Candidate[]).catch(() => [])
+  return Array.isArray(found) ? found : []
 }
 
 async function load($: EngineInterface, cli: string): Promise<Tree[]> {
   try {
     const trees = JSON.parse(await wtm($, cli, ['list', '--json'])) as Tree[]
     await update($, view, v => ({ ...v, trees, error: undefined }))
+    const found = await scan($, cli)
+    await update($, view, v => ({ ...v, found }))
     return trees
   } catch (error) {
     await update($, view, v => ({ ...v, trees: [], error: String((error as Error).message ?? error) }))
@@ -71,6 +84,100 @@ async function askRemove($: EngineInterface, path: string, prunable: boolean) {
         : undefined
   }
   await update($, view, v => ({ ...v, confirm: path, doomed }))
+}
+
+const ticked = (c: Candidate, ticks: View['ticks']) => c.blockers.length === 0 && (ticks?.[c.path] ?? c.ready)
+
+/** Removes the ticked worktrees, after checking each is still as it was shown. */
+async function cleanUp($: EngineInterface, cli: string) {
+  const { found = [], ticks } = await read($, view)
+  const shown = found.filter(c => ticked(c, ticks))
+  if (!shown.length || !(await claim($, 'Cleaning up…'))) return
+  try {
+    const now = await scan($, cli)
+    const same = shown.filter(c => now.some(n => n.path === c.path && n.head === c.head && n.alsoDeletes.join() === c.alsoDeletes.join()))
+    const cleaned = same.length
+      ? (JSON.parse(await wtm($, cli, ['clean', ...same.map(c => c.path), '--yes', '--json'])) as Removed[])
+      : []
+    if (same.length < shown.length) $.ui.toast('Some worktrees changed since you looked, so they were left. Check them again.')
+    await update($, view, v => ({ ...v, cleaned, reviewing: false, ticks: undefined, selected: undefined }))
+  } catch (error) {
+    $.ui.toast(reason(error))
+  }
+  await load($, cli)
+  await update($, view, v => ({ ...v, busy: undefined }))
+}
+
+/** Puts a cleaned branch and worktree back. Ignored files do not come back. */
+async function bringBack($: EngineInterface, cli: string, gone: Removed) {
+  await act($, cli, `Bringing back ${gone.branch}…`, async () => {
+    if (gone.branchDeleted) {
+      // An earlier try may have made the branch and then failed, so an identical one is fine.
+      const now = await $.process.run(['git', 'rev-parse', '--verify', '-q', `refs/heads/${gone.branch}`])
+      const at = now.exitCode === 0 ? now.stdout.trim() : ''
+      if (/^[0-9a-f]{40}$/.test(at) && at !== gone.head)
+        throw new Error(`Branch ${gone.branch} now points elsewhere. The removed commit is ${gone.head}.`)
+      if (at !== gone.head) {
+        const ran = await $.process.run(['git', 'branch', gone.branch!, gone.head])
+        if (ran.exitCode !== 0) throw new Error(ran.stderr.trim())
+      }
+    }
+    await wtm($, cli, ['create', gone.branch!, '--path', gone.path])
+    await update($, view, v => ({ ...v, cleaned: v.cleaned?.filter(r => r.path !== gone.path) }))
+    return `Brought back ${gone.branch}`
+  })
+}
+
+/** The banner, the review list behind it, and what was just removed. */
+async function cleanPanel($: EngineInterface, e: Surface, cli: string) {
+  const { Box, Text, Button } = $.ui.resolve(e)
+  const { found = [], reviewing, ticks, cleaned = [] } = await read($, view)
+  const able = found.filter(c => c.blockers.length === 0)
+  const picked = found.filter(c => ticked(c, ticks)).length
+  const title = (c: Candidate) => c.branch ?? `detached ${c.head.slice(0, 7)}`
+
+  return (
+    <Box flexDirection="column" gap="xs" alignItems="flex-start">
+      {cleaned.map(r => (
+        <Box gap={2} flexWrap="wrap">
+          <Text color={r.error ? 'error' : 'success'}>
+            {r.error ? `${r.branch ?? r.path}: ${r.error}` : `Removed ${r.branch ?? r.path}`}
+          </Text>
+          {!r.error && r.branch !== undefined && (
+            <Button key={`undo:${r.path}`} label="Undo" plain onPress={() => bringBack($, cli, r)} />
+          )}
+        </Box>
+      ))}
+      {found.length > 0 && (
+        <Button
+          key="review"
+          label={able.length ? `🍂 ${able.length} ready to clean up ${reviewing ? '▾' : '▸'}` : `${found.length} merged, kept for now ${reviewing ? '▾' : '▸'}`}
+          onPress={() => update($, view, v => ({ ...v, reviewing: !v.reviewing }))}
+        />
+      )}
+      {reviewing && found.map(c => (
+        <Box flexDirection="column" paddingLeft={2} alignItems="flex-start">
+          {c.blockers.length === 0 ? (
+            <Button
+              key={`tick:${c.path}`}
+              plain
+              label={`${ticked(c, ticks) ? '☑' : '☐'} ${title(c)}`}
+              onPress={() => update($, view, v => ({ ...v, ticks: { ...v.ticks, [c.path]: !ticked(c, v.ticks) } }))}
+            />
+          ) : (
+            <Text dimColor>– {title(c)}</Text>
+          )}
+          <Text dimColor size="footnote">{c.blockers.length ? `Kept: ${c.blockers.join(', ')}` : c.reason}</Text>
+          {c.blockers.length === 0 && c.alsoDeletes.length > 0 && (
+            <Text color="warning" size="footnote">Also deletes: {c.alsoDeletes.join(', ')}</Text>
+          )}
+        </Box>
+      ))}
+      {reviewing && picked > 0 && (
+        <Button key="clean" label={`Remove ${picked} worktree${picked === 1 ? '' : 's'}`} variant="primary" onPress={() => cleanUp($, cli)} />
+      )}
+    </Box>
+  )
 }
 
 /** Runs one action, shows what it is doing, then reads the worktrees again. */
@@ -401,9 +508,9 @@ async function panel(
   editor: string,
 ) {
   const elements = $.ui.resolve(e)
-  const { Box, Text, Button, Input, Select, Code } = elements
+  const { Box, Text, Button, Input, Select, Code, Link } = elements
   const Svg = e.surface !== 'terminal' && 'Svg' in elements ? elements.Svg : undefined
-  const { trees, error, confirm, doomed, detail, selected, form, draft, names, failure, creating } = await read($, view)
+  const { trees, found = [], error, confirm, doomed, detail, selected, form, draft, names, failure, creating } = await read($, view)
   const all = nodes(trees)
   const root = trees.find(t => t.isMain)
   const trunk = root?.base ?? root?.branch ?? 'HEAD'
@@ -479,38 +586,24 @@ async function panel(
       )}
       {creator('top')}
 
-      <Box flexDirection="column" gap="xs">
+      {error === undefined && (await cleanPanel($, e, cli))}
+
+      <Box flexDirection="row" flexWrap="wrap" gap={1} alignItems="flex-start">
         {all.map(n => {
           const t = n.tree
-          const indent = Math.min(n.depth, 5) * 2
-          const elbow = n.depth > 0 ? '└ ' : ''
-          if (!t)
-            return Svg ? (
-              <Box>
-                <Svg source={card(n, false).source} alt={card(n, false).alt} />
-              </Box>
-            ) : (
-              <Box paddingLeft={indent + 1}>
-                <Text dimColor>
-                  {elbow}
-                  {n.id} (not checked out)
-                </Text>
-              </Box>
-            )
-
+          if (!t) return null
           const isOpen = n.id === selected
+          const ready = found.some(c => c.path === t.path && c.blockers.length === 0)
+          const drawn = drawing(t, ready, isOpen)
           const state = status(t)
-          const restack = t.stack?.needsRestack === true
           const under = n.parent === undefined ? '' : `, on ${n.parent}`
 
-          const drawn = card(n, isOpen)
-
           return (
-            <Box key={`item:${n.id}`} flexDirection="column" alignItems="flex-start">
+            <Box key={`tile:${n.id}`} alignItems="flex-start">
               <Button
                 key={`row:${n.id}`}
                 plain
-                label={`${elbow}${n.id}${under}, ${state.label}, ${facts(t)}${restack ? ', needs restack' : ''}`}
+                label={`${n.id}${under}, ${state.label}, ${facts(t)}${ready ? ', ready to clean' : ''}`}
                 onPress={() =>
                   update($, view, v => ({
                     ...v,
@@ -528,16 +621,33 @@ async function panel(
                 ) : (
                   <Text bold={isOpen}>
                     {isOpen ? '▾ ' : '▸ '}
-                    {elbow}
                     {n.id} · {state.label} · {facts(t, n.parent)}
-                    {restack ? ' · needs restack' : ''}
+                    {ready ? ' · ready to clean' : ''}
                   </Text>
                 )}
               </Button>
+            </Box>
+          )
+        })}
+      </Box>
 
+      <Box flexDirection="column">
+        {all.map(n => {
+          const t = n.tree
+          if (!t || n.id !== selected) return null
+          const isOpen = true
+                    const state = status(t)
+
+          return (
+            <Box key={`item:${n.id}`} flexDirection="column" alignItems="flex-start">
               {isOpen && (
-                <Box flexDirection="column" gap="sm" paddingLeft={indent * 2 + 6} paddingTop="xs" paddingBottom="md">
+                <Box flexDirection="column" gap="sm" paddingTop="xs" paddingBottom="md">
+                  <Text weight="semibold">{n.id}</Text>
+                  <Text dimColor size="footnote">
+                    {state.label} · {facts(t, n.parent)}
+                  </Text>
                   <Text dimColor size="footnote">{short(t.path)}</Text>
+                  {t.live === true && <Link href={`http://localhost:${t.port}`} label={`Open localhost:${t.port}`} />}
                   {t.prunable ? (
                     <Text color="error">Its folder was deleted. Remove it to tidy up.</Text>
                   ) : (
@@ -592,6 +702,11 @@ async function panel(
                         />
                       )}
                       <Button
+                        key={`run:${t.path}`}
+                        label="Copy run command"
+                        onPress={press => copy($, `${cd(t.path)} && wtm run -- npm run dev`, press.surface)}
+                      />
+                      <Button
                         key={`cd:${t.path}`}
                         label="Copy cd command"
                         onPress={async press => {
@@ -635,7 +750,10 @@ async function panel(
                           key={`confirm:${t.path}`}
                           label="Remove worktree"
                           onPress={() =>
-                            act($, cli, `Removing ${n.id}…`, async () => (await wtm($, cli, ['remove', t.path])).trim())
+                            act($, cli, `Removing ${n.id}…`, async () =>
+                              // Only ignored files that were listed above are agreed to.
+                              (await wtm($, cli, ['remove', t.path, ...(doomed?.length ? ['--discard-ignored'] : [])])).trim(),
+                            )
                           }
                         />
                         {t.branch !== undefined && !t.prunable && (
@@ -644,7 +762,7 @@ async function panel(
                             label="Remove and delete branch"
                             onPress={() =>
                               act($, cli, `Removing ${n.id}…`, async () =>
-                                (await wtm($, cli, ['remove', t.path, '--delete-branch'])).trim(),
+                                (await wtm($, cli, ['remove', t.path, '--delete-branch', ...(doomed?.length ? ['--discard-ignored'] : [])])).trim(),
                               )
                             }
                           />

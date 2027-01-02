@@ -1,5 +1,5 @@
 /** Read-only views of a repository (commit graph, file history, pull requests) and opening a PR in a worktree. */
-import { create } from './core.ts';
+import { create , type Config } from './core.ts';
 import { exec, git, gitOk } from './git.ts';
 
 export interface GraphRow {
@@ -219,7 +219,7 @@ export async function pullRequests(cwd: string): Promise<PullRequestGroup[]> {
 }
 
 /** Puts a pull request's branch in a worktree, reusing one that already has it. */
-export async function checkoutPullRequest(cwd: string, number: number): Promise<{ path: string; branch: string }> {
+export async function checkoutPullRequest(cwd: string, number: number, overrides?: Partial<Config>): Promise<{ path: string; branch: string }> {
   if (!Number.isInteger(number) || number < 1) throw new Error('Give a pull request number.');
   const pr = JSON.parse(await gh(cwd, 'pr', 'view', String(number), '--json', 'headRefName,isCrossRepository')) as {
     headRefName: string; isCrossRepository: boolean;
@@ -234,5 +234,5 @@ export async function checkoutPullRequest(cwd: string, number: number): Promise<
   if (pr.isCrossRepository) {
     if (!local) await git(cwd, 'fetch', 'origin', `pull/${number}/head:${branch}`);
   } else await git(cwd, 'fetch', 'origin', branch);
-  return { path: (await create(cwd, branch)).path, branch };
+  return { path: (await create(cwd, branch, {}, overrides)).path, branch };
 }

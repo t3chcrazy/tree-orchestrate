@@ -6,6 +6,9 @@ import {
   changes, create, linkWorktree, list, loadConfig, lock, remove, unlinkWorktree, worktreeParent, worktrees,
   type Config, type Method, type Worktree, type WorktreeInfo,
 } from '../../src/core.ts';
+import { candidates, clean, dropBranch, restore, type Candidate, type Removed } from '../../src/clean.ts';
+import { portFor } from '../../src/ports.ts';
+import { COLOURS, drawing, identity } from '../../claude-mod/hooks/art.ts';
 import { git } from '../../src/git.ts';
 import { checkoutPullRequest, diff, fileHistory, graph, pullRequests } from '../../src/insight.ts';
 
@@ -15,7 +18,7 @@ const settings = () => vscode.workspace.getConfiguration('treeOrchestrate', vsco
 function overrides(): Partial<Config> {
   const config = settings();
   const set: Partial<Record<keyof Config, unknown>> = {};
-  for (const key of ['worktreeDir', 'link', 'copy', 'method'] as const) {
+  for (const key of ['worktreeDir', 'link', 'copy', 'method', 'disposable'] as const) {
     const found = config.inspect(key);
     set[key] = found?.workspaceFolderValue ?? found?.workspaceValue ?? found?.globalValue;
   }
@@ -115,16 +118,20 @@ async function removeFlow(cwd: string, tree: Worktree): Promise<void> {
     `Remove the worktree '${label(tree)}'?`, { modal: true, detail: `${tree.path}\n\nThe branch is kept unless you delete it.` },
     'Remove', ...(tree.branch ? [DROP] : []));
   if (!ok) return;
+  const attempt = (force: boolean, discardIgnored = false) =>
+    progress('Removing worktree…', () => remove(cwd, tree.path, force, { discardIgnored }, overrides()));
   try {
-    await progress('Removing worktree…', () => remove(cwd, tree.path));
+    await attempt(false);
   } catch (error) {
+    // Ignored files are agreed to on their own, so that uncommitted work stays protected.
+    const ignored = message(error).startsWith('Ignored files');
+    const yes = ignored ? 'Delete Them and Remove' : 'Discard and Remove';
     const forced = await vscode.window.showWarningMessage(
-      'Removing would lose work.', { modal: true, detail: `${message(error)}\n\nThis cannot be undone.` }, 'Discard and Remove');
+      'Removing would lose work.', { modal: true, detail: `${message(error).replace(/ \([^)]*--[^)]*\)/, '')}\n\nThis cannot be undone.` }, yes);
     if (!forced) return;
-    await progress('Removing worktree…', () => remove(cwd, tree.path, true));
+    await attempt(!ignored, ignored);
   }
-  // -d only: git keeps a branch whose commits are nowhere else, and says why.
-  if (ok === DROP && tree.branch) await git(cwd, 'branch', '-d', tree.branch);
+  if (ok === DROP && tree.branch) await dropBranch(cwd, tree.branch, tree.head);
 }
 
 function restack(path: string) {
@@ -149,6 +156,11 @@ interface Message {
 
 class Panel implements vscode.WebviewViewProvider {
   private view?: vscode.WebviewView;
+  /** What the person was shown, and so what they can agree to remove or bring back. */
+  private found: Candidate[] = [];
+  private removed: Removed[] = [];
+  /** Keeps the status bar in step with what the panel reads. */
+  onRefresh?: () => unknown;
   private readonly root: vscode.Uri;
 
   constructor(root: vscode.Uri) {
@@ -162,11 +174,15 @@ class Panel implements vscode.WebviewViewProvider {
     const uri = (file: string) => view.webview.asWebviewUri(vscode.Uri.joinPath(media, file));
     const nonce = randomBytes(16).toString('base64');
     view.webview.html = `<!doctype html><html><head><meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${view.webview.cspSource}; script-src 'nonce-${nonce}';">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src ${view.webview.cspSource}; script-src 'nonce-${nonce}';">
 <link rel="stylesheet" href="${uri('panel.css')}"></head>
 <body><div id="app" class="message">Loading…</div><script nonce="${nonce}" src="${uri('panel.js')}"></script></body></html>`;
     view.webview.onDidReceiveMessage((m) => run(() => this.receive(m)));
     view.onDidChangeVisibility(() => view.visible && this.refresh());
+  }
+
+  get visible() {
+    return !!this.view?.visible;
   }
 
   private post(data: unknown) {
@@ -206,11 +222,35 @@ class Panel implements vscode.WebviewViewProvider {
       return void (await this.refresh());
     }
     if (command === 'openPr') {
-      const made = await progress(`Opening #${m.number} in a worktree…`, () => checkoutPullRequest(cwd, m.number ?? 0));
+      const made = await progress(`Opening #${m.number} in a worktree…`, () => checkoutPullRequest(cwd, m.number ?? 0, overrides()));
       return void (await open(made.path, true));
     }
-    const tree = (await worktrees(cwd)).find((w) => w.path === path);
+    if (command === 'clean') {
+      const picks = this.found.filter((c) => m.paths?.includes(c.path)).map((c) => ({ path: c.path, head: c.head, seen: c.alsoDeletes }));
+      this.removed = await progress('Cleaning up…', () => clean(cwd, picks, {}, overrides()));
+      await this.post({ cleaned: this.removed });
+      return void (await this.refresh());
+    }
+    if (command === 'undo') {
+      const gone = this.removed.find((r) => r.path === path && !r.error);
+      if (!gone) return;
+      await progress(`Bringing back ${gone.branch ?? gone.path}…`, () => restore(cwd, gone, overrides()));
+      this.removed = this.removed.filter((r) => r !== gone);
+      await this.post({ cleaned: this.removed });
+      return void (await this.refresh());
+    }
+    const all = await worktrees(cwd);
+    const tree = all.find((w) => w.path === path);
     if (!tree) return this.refresh();
+    if (command === 'terminal') {
+      const port = await portFor(tree.path, all.map((w) => w.path));
+      vscode.window.createTerminal({ name: `${label(tree)} :${port}`, cwd: tree.path, env: { PORT: String(port) } }).show();
+      return void (await this.refresh());
+    }
+    if (command === 'openPort') {
+      const port = await portFor(tree.path, all.map((w) => w.path));
+      return void (await vscode.env.openExternal(vscode.Uri.parse(`http://localhost:${port}`)));
+    }
     if (command === 'openNew' || command === 'openHere') return void (await open(tree.path, command === 'openNew'));
     if (command === 'link') await linkFlow(cwd, tree.path);
     if (command === 'unlink') await unlinkWorktree(cwd, tree.path);
@@ -225,11 +265,16 @@ class Panel implements vscode.WebviewViewProvider {
   }
 
   async refresh(): Promise<WorktreeInfo[] | undefined> {
+    await this.onRefresh?.();
     if (!this.view) return;
     try {
       const { cwd, current } = await repository();
       const trees = await list(cwd, overrides());
-      await this.view.webview.postMessage({ trees, current });
+      this.found = await candidates(cwd, {}, overrides()).catch(() => []);
+      const ready = new Set(this.found.filter((c) => !c.blockers.length).map((c) => c.path));
+      const looks = Object.fromEntries(trees.map((w) =>
+        [w.path, { art: drawing(w, ready.has(w.path), w.path === current).source, colour: COLOURS[identity(w)] }]));
+      await this.view.webview.postMessage({ trees, current, looks, found: this.found, cleaned: this.removed });
       return trees;
     } catch (error) {
       await this.view.webview.postMessage({ error: message(error) });
@@ -256,8 +301,24 @@ async function autoLink(): Promise<void> {
   await progress('Linking dependencies from the root checkout…', () => linkWorktree(found.cwd, here.path, overrides()));
 }
 
+/** Says which worktree this window is, in its own colour. Pressing it switches. */
+async function showWindow(item: vscode.StatusBarItem): Promise<void> {
+  const found = await repository().catch(() => undefined);
+  const all = found ? await worktrees(found.cwd).catch(() => []) : [];
+  const here = all.find((w) => w.path === found?.current);
+  if (!here || all.length < 2) return item.hide();
+  item.text = `$(git-branch) ${label(here)}`;
+  item.color = COLOURS[identity(here)];
+  item.tooltip = `Worktree ${here.path}\nPress to switch`;
+  item.command = 'treeOrchestrate.open';
+  item.show();
+}
+
 export function activate(context: vscode.ExtensionContext) {
   const panel = new Panel(context.extensionUri);
+  const status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 50);
+  context.subscriptions.push(status);
+  panel.onRefresh = () => showWindow(status);
   const command = (name: string, task: () => Promise<unknown>) =>
     vscode.commands.registerCommand(`treeOrchestrate.${name}`, () => run(async () => {
       await task();
@@ -270,17 +331,16 @@ export function activate(context: vscode.ExtensionContext) {
     command('refresh', async () => {}),
     command('open', async () => {
       const { cwd, current } = await repository();
-      const tree = await pickWorktree(cwd, 'Open worktree', (w) => w.path !== current && !w.prunable);
-      if (!tree) return;
-      const where = await vscode.window.showQuickPick(['New window', 'This window'], { title: `Open ${label(tree)} in` });
-      if (where) await open(tree.path, where === 'New window');
+      // One pick: VS Code brings forward the window that already has the folder, or opens one.
+      const tree = await pickWorktree(cwd, 'Switch to worktree', (w) => w.path !== current && !w.prunable);
+      if (tree) await open(tree.path, true);
     }),
     command('link', async () => {
       const { cwd } = await repository();
       const tree = await pickWorktree(cwd, 'Link dependencies into', (w) => !w.isMain && !w.prunable);
       if (tree) await linkFlow(cwd, tree.path);
     }),
-    vscode.window.onDidChangeWindowState((s) => s.focused && panel.refresh()),
+    vscode.window.onDidChangeWindowState((s) => s.focused && (panel.visible ? panel.refresh() : showWindow(status))),
     vscode.workspace.onDidChangeConfiguration((e) => e.affectsConfiguration('treeOrchestrate') && panel.refresh()),
   );
 

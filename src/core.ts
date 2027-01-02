@@ -1,9 +1,10 @@
 import { existsSync } from 'node:fs';
 import { mkdir, readFile, realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, join, resolve } from 'node:path';
-import { editedCopies, link, readState, status, unlink, type Config, type DepsStatus, type Item } from './deps.ts';
+import { basename, join, resolve, sep } from 'node:path';
+import { editedCopies, ignoredFiles, link, readState, status, unlink, type Config, type DepsStatus, type Item } from './deps.ts';
 import { git, gitOk } from './git.ts';
+import { isListening, savedPort } from './ports.ts';
 import { stackInfo, type StackInfo } from './stack.ts';
 
 export type { Config, DepsStatus, Item, Method } from './deps.ts';
@@ -15,6 +16,7 @@ export const DEFAULTS: Config = {
   link: ['node_modules'],
   copy: ['.env*'],
   method: 'auto',
+  disposable: ['dist', '.next', 'coverage', '.turbo', '__pycache__', '.DS_Store'],
 };
 
 export interface Worktree {
@@ -35,6 +37,10 @@ export interface WorktreeInfo extends Worktree {
   behind: number;
   deps: DepsStatus;
   stack?: StackInfo;
+  /** The port kept for this worktree, once something has asked for one. */
+  port?: number;
+  /** Whether something is answering on that port. */
+  live?: boolean;
 }
 
 /** Every worktree of the repository, whichever tool created it. The root checkout comes first. */
@@ -69,7 +75,7 @@ export async function loadConfig(root: string, overrides: Partial<Config> = {}):
 export const worktreeParent = (root: string, config: Config) =>
   resolve(root, config.worktreeDir.replace(/^~(?=\/|$)/, homedir()).replaceAll('{repo}', basename(root)));
 
-async function context(cwd: string, overrides?: Partial<Config>) {
+export async function context(cwd: string, overrides?: Partial<Config>) {
   const all = await worktrees(cwd);
   const [main] = all;
   if (main.bare) throw new Error('Bare repositories have no root checkout to take dependencies from.');
@@ -77,7 +83,7 @@ async function context(cwd: string, overrides?: Partial<Config>) {
 }
 
 /** Finds a worktree by branch name or by any path inside it. */
-async function find(all: Worktree[], cwd: string, target = '.'): Promise<Worktree> {
+export async function find(all: Worktree[], cwd: string, target = '.'): Promise<Worktree> {
   const byBranch = all.find((w) => w.branch === target);
   if (byBranch) return byBranch;
   const path = await realpath(resolve(cwd, target)).catch(() => undefined);
@@ -88,7 +94,7 @@ async function find(all: Worktree[], cwd: string, target = '.'): Promise<Worktre
   return match;
 }
 
-async function trunkBranch(root: string): Promise<string | undefined> {
+export async function trunkBranch(root: string): Promise<string | undefined> {
   const remote = (await git(root, 'symbolic-ref', '--short', 'refs/remotes/origin/HEAD').catch(() => '')).trim();
   for (const name of [remote.replace(/^origin\//, ''), 'main', 'master']) {
     if (name && (await gitOk(root, 'rev-parse', '--verify', '-q', `refs/heads/${name}`))) return name;
@@ -103,13 +109,20 @@ export async function list(cwd: string, overrides?: Partial<Config>): Promise<Wo
   return Promise.all(all.map(async (w) => {
     const info: WorktreeInfo = { ...w, changes: 0, base: trunk, ahead: 0, behind: 0, deps: 'none' };
     if (w.prunable || !existsSync(w.path)) return info;
-    info.changes = (await git(w.path, 'status', '--porcelain')).split('\n').filter(Boolean).length;
+    // One broken worktree must not hide all the others.
+    try {
+    info.changes = (await git(w.path, 'status', '--porcelain', '--untracked-files=normal')).split('\n').filter(Boolean).length;
+    info.port = await savedPort(w.path);
+    if (info.port) info.live = await isListening(info.port);
     info.deps = await status(root, w.path, config);
     if (trunk && w.head) {
       const counts = await git(w.path, 'rev-list', '--left-right', '--count', `${trunk}...HEAD`);
       [info.behind, info.ahead] = counts.trim().split(/\s+/).map(Number);
     }
     if (trunk && w.branch && w.branch !== trunk) info.stack = await stackInfo(w.path, w.branch, trunk, branches);
+    } catch {
+      return info;
+    }
     return info;
   }));
 }
@@ -185,9 +198,21 @@ export async function prune(cwd: string): Promise<string> {
   return (await git(root, 'worktree', 'prune', '--verbose')).trim();
 }
 
+export interface RemoveOptions {
+  /** Delete ignored files that exist nowhere else. Uncommitted changes are still refused. */
+  discardIgnored?: boolean;
+}
+
+/** A rebase or bisect that is paused in a worktree, which removing it would throw away. */
+export async function unfinished(tree: string): Promise<'rebase' | 'bisect' | undefined> {
+  const dir = resolve(tree, (await git(tree, 'rev-parse', '--git-dir')).trim());
+  if (existsSync(join(dir, 'rebase-merge')) || existsSync(join(dir, 'rebase-apply'))) return 'rebase';
+  return existsSync(join(dir, 'BISECT_LOG')) ? 'bisect' : undefined;
+}
+
 /** Removes a worktree, keeping its branch. Refuses to lose work unless `force` is set. */
-export async function remove(cwd: string, target: string, force = false): Promise<string> {
-  const { all, root } = await context(cwd);
+export async function remove(cwd: string, target: string, force = false, options: RemoveOptions = {}, overrides?: Partial<Config>): Promise<string> {
+  const { all, root, config } = await context(cwd, overrides);
   const tree = await find(all, cwd, target);
   if (tree.isMain) throw new Error('Refusing to remove the root checkout.');
   if (tree.locked) throw new Error('This worktree is locked. Run `git worktree unlock` first.');
@@ -196,14 +221,38 @@ export async function remove(cwd: string, target: string, force = false): Promis
     await git(root, 'worktree', 'remove', tree.path);
     return tree.path;
   }
+  const inner = all.find((w) => w.path.startsWith(tree.path + sep));
+  if (inner) throw new Error(`Another worktree lives inside this one: ${inner.path}`);
+  // Everything is checked before anything is touched, and every loss is named at once, because
+  // `force` agrees to all of them.
   if (!force) {
-    const dirty = await git(tree.path, 'status', '--porcelain');
-    if (dirty.trim()) throw new Error(`Uncommitted changes (use --force to discard):\n${dirty.trimEnd()}`);
+    const losses: string[] = [];
+    const dirty = await git(tree.path, 'status', '--porcelain', '--untracked-files=normal');
+    if (dirty.trim()) losses.push(`Uncommitted changes (use --force to discard):\n${dirty.trimEnd()}`);
     const edited = await editedCopies(root, tree.path);
-    if (edited.length) throw new Error(`Edited copies would be lost (use --force to discard): ${edited.join(', ')}`);
+    if (edited.length) losses.push(`Edited copies would be lost (use --force to discard): ${edited.join(', ')}`);
+    const midway = await unfinished(tree.path);
+    if (midway) losses.push(`A ${midway} is unfinished and would be lost (use --force to discard).`);
+    if (!tree.branch && !(await git(root, 'for-each-ref', '--count=1', `--contains=${tree.head}`)).trim()) {
+      losses.push(`The commits at this detached HEAD are on no branch and would be lost (use --force to discard). To keep them: git branch <name> ${tree.head.slice(0, 7)}`);
+    }
+    if (!options.discardIgnored) {
+      const ignored = await ignoredFiles(root, tree.path, config);
+      if (ignored.length) {
+        losses.push(`Ignored files would be deleted (use --discard-ignored to allow it): ${ignored.join(', ')}`);
+      }
+    }
+    if (losses.length) throw new Error(losses.join('\n'));
   }
   // Links go first so that nothing can reach the root's folders through them.
-  if ((await readState(tree.path)).length) await unlink(root, tree.path, true);
-  await git(root, 'worktree', 'remove', ...(force ? ['--force'] : []), tree.path);
+  const linked = (await readState(tree.path)).length > 0;
+  if (linked) await unlink(root, tree.path, true);
+  try {
+    await git(root, 'worktree', 'remove', ...(force ? ['--force'] : []), tree.path);
+  } catch (error) {
+    // Git can still refuse, for example with submodules. Put the dependencies back.
+    if (linked) await link(root, tree.path, config);
+    throw error;
+  }
   return tree.path;
 }

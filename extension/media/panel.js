@@ -27,54 +27,59 @@ const DEPS = {
 
 const name = (w) => w.branch ?? `detached ${w.head.slice(0, 7)}`;
 
-/** One row per branch, indented under the branch it forked from. */
-function forks(trees) {
-  const nodes = new Map();
-  const add = (id, parent, tree) => {
-    const node = nodes.get(id) ?? { id, children: [] };
-    Object.assign(node, parent && { parent }, tree && { tree, label: name(tree) });
-    node.label ??= id;
-    nodes.set(id, node);
-  };
-  for (const w of trees) {
-    const id = w.branch ?? w.path;
-    const parent = w.branch && w.branch !== w.base ? (w.stack?.parent ?? w.base) : undefined;
-    add(id, parent, w);
-    if (parent) add(parent);
-  }
-  for (const node of nodes.values()) if (node.parent) nodes.get(node.parent).children.push(node);
+/** An SVG drawn by the extension host, shown as a picture so nothing in it can run. */
+function picture(svgText, alt) {
+  const image = el('img');
+  image.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svgText)}`;
+  image.alt = alt;
+  return image;
+}
 
-  const rows = [];
-  const seen = new Set();
-  const visit = (node, depth) => {
-    if (seen.has(node)) return;
-    seen.add(node);
-    node.row = rows.length;
-    node.depth = depth;
-    rows.push(node);
-    node.children.forEach((child) => visit(child, depth + 1));
-  };
-  [...nodes.values()].filter((n) => !n.parent).forEach((n) => visit(n, 0));
-  nodes.forEach((n) => visit(n, 0));
+function grove() {
+  const box = el('div', 'grove');
+  for (const w of state.trees) {
+    const tile = el('button', state.focus === w.path ? 'tile chosen' : 'tile');
+    tile.setAttribute('aria-pressed', state.focus === w.path);
+    tile.append(picture(state.looks?.[w.path]?.art ?? '', `${name(w)}${w.changes ? `, ${w.changes} changed` : ''}`));
+    tile.title = `${name(w)}\n${w.path}`;
+    tile.dataset.key = w.path;
+    tile.addEventListener('click', () => set({ focus: state.focus === w.path ? undefined : w.path, open: undefined, detail: undefined }));
+    box.append(tile);
+  }
+  return box;
+}
 
-  const x = (n) => 8 + n.depth * 16;
-  const y = (n) => 11 + n.row * 22;
-  const root = svg('svg', { height: rows.length * 22, role: 'img', 'aria-label': 'Branch fork graph' });
-  for (const n of rows) {
-    const parent = n.parent && nodes.get(n.parent);
-    if (parent) root.append(svg('path', { d: `M${x(parent)} ${y(parent) + 5}V${y(n)}H${x(n) - 4}` }));
+/** What one worktree can do, most useful first. */
+function steps(w, current) {
+  const list = [];
+  const add = (label, command) => list.push([label, command]);
+  if (!w.prunable) {
+    const here = w.path === current;
+    if (!w.isMain && ['missing', 'needs-install', 'shared-outdated'].includes(w.deps)) add('Link dependencies', 'link');
+    if (w.stack?.needsRestack) add('Restack', 'restack');
+    if (!here) add('Open in new window', 'openNew');
+    if (w.live) add(`Open localhost:${w.port}`, 'openPort');
+    add(w.port ? `Terminal on :${w.port}` : 'Terminal with own port', 'terminal');
+    if (!here) add('Open here', 'openHere');
+    if (w.branch) add('Commits', 'commits');
+    if (w.changes) add(`${w.changes} changed files`, 'changes');
+    if (!w.isMain) {
+      if (!['missing', 'needs-install', 'shared-outdated'].includes(w.deps)) add('Link', 'link');
+      if (['shared', 'shared-outdated', 'copy', 'needs-install'].includes(w.deps)) add('Unlink', 'unlink');
+    }
   }
-  for (const n of rows) {
-    const restack = n.tree?.stack?.needsRestack;
-    root.append(svg('circle', { cx: x(n), cy: y(n), r: 4, class: n.tree ? '' : 'ghost' }));
-    root.append(svg('text', { x: x(n) + 10, y: y(n) + 4, class: restack ? 'warn' : '' }, restack ? `⚠ ${n.label}` : n.label));
-    if (restack) root.lastChild.append(svg('title', {}, 'Needs restack'));
+  if (!w.isMain) {
+    add(w.locked ? 'Unlock' : 'Lock', w.locked ? 'unlock' : 'lock');
+    if (!w.prunable && w.path !== current) add('Remove', 'remove');
   }
-  return root;
+  return list;
 }
 
 function card(w, current) {
-  const box = el('div', w.path === current ? 'card current' : 'card');
+  const chosen = state.focus === w.path;
+  const box = el('div', chosen ? 'card chosen' : 'card');
+  box.dataset.key = w.path;
+  box.style.borderLeftColor = state.looks?.[w.path]?.colour ?? '';
   box.append(el('div', 'title', name(w)), el('div', 'path', w.path));
 
   const meta = [
@@ -96,34 +101,66 @@ function card(w, current) {
   box.append(badges);
 
   const actions = el('div', 'actions');
-  const button = (label, command, className) => {
-    const node = el('button', className, label);
-    node.addEventListener('click', () => {
+  const all = steps(w, current);
+  if (state.found?.some((c) => c.path === w.path && !c.blockers.length)) all.unshift(['Clean up…', 'review']);
+  const expanded = state.more === w.path;
+  for (const [label, command] of expanded ? all : all.slice(0, 1)) {
+    actions.append(action(label, () => {
       if (command === 'changes') set({ open: state.open === w.path ? undefined : w.path, detail: undefined });
-      vscode.postMessage({ command, path: w.path });
-    });
-    actions.append(node);
-  };
-  if (!w.prunable) {
-    if (w.path !== current) {
-      button('Open in new window', 'openNew', 'primary');
-      button('Open here', 'openHere');
-    }
-    if (!w.isMain) {
-      button('Link', 'link');
-      if (['shared', 'shared-outdated', 'copy', 'needs-install'].includes(w.deps)) button('Unlink', 'unlink');
-      if (w.stack?.needsRestack) button('Restack', 'restack');
-      if (w.path !== current) button('Remove', 'remove');
-    }
+      if (command === 'review') return set({ reviewing: true, focus: undefined });
+      send(command, { path: w.path });
+    }, actions.children.length ? '' : 'primary'));
   }
-  if (!w.prunable) {
-    if (w.branch) button('Commits', 'commits');
-    if (w.changes) button(`${w.changes} changed files`, 'changes');
+  if (all.length > 1) {
+    const toggle = action(expanded ? 'Less' : 'More', () => set({ more: expanded ? undefined : w.path }), 'link');
+    toggle.setAttribute('aria-expanded', expanded);
+    actions.append(toggle);
   }
-  if (!w.isMain) button(w.locked ? 'Unlock' : 'Lock', w.locked ? 'unlock' : 'lock');
   box.append(actions);
   if (state.open === w.path) box.append(code(state.detail));
   return box;
+}
+
+/** Merged work that can go. Nothing is removed until its button is pressed, and it can be undone. */
+function cleanUp() {
+  const done = state.cleaned ?? [];
+  const results = done.map((r) => {
+    const line = el('div', 'actions');
+    line.append(el('span', r.error ? 'grow del' : 'grow meta', r.error ? `${r.branch ?? r.path}: ${r.error}` : `Removed ${r.branch ?? r.path}`));
+    if (!r.error) line.append(action('Undo', () => send('undo', { path: r.path })));
+    return line;
+  });
+  const found = state.found ?? [];
+  const able = found.filter((c) => !c.blockers.length);
+  if (!found.length) return results;
+  const banner = action(able.length ? `🍂 ${able.length} ready to clean up` : `${found.length} merged, kept for now`,
+    () => set({ reviewing: !state.reviewing }), 'banner');
+  banner.setAttribute('aria-expanded', !!state.reviewing);
+  if (!state.reviewing) return [...results, banner];
+
+  const ticked = (c) => state.ticks?.[c.path] ?? c.ready;
+  const rows = found.map((c) => {
+    const line = el('label', c.blockers.length ? 'pick blocked' : 'pick');
+    line.dataset.key = `pick:${c.path}`;
+    const box = el('input');
+    box.type = 'checkbox';
+    box.checked = !c.blockers.length && ticked(c);
+    box.disabled = !!c.blockers.length;
+    box.addEventListener('change', () => set({ ticks: { ...state.ticks, [c.path]: box.checked } }));
+    const text = el('div', 'grow');
+    text.append(el('div', 'title', c.branch ?? c.head.slice(0, 7)),
+      el('div', 'meta', c.blockers.length ? `Kept: ${c.blockers.join(', ')}` : c.reason));
+    if (c.alsoDeletes.length) text.append(el('div', 'meta warn', `Also deletes: ${c.alsoDeletes.join(', ')}`));
+    line.append(box, text);
+    return line;
+  });
+  const picked = able.filter(ticked).map((c) => c.path);
+  const go = action(`Remove ${picked.length} worktree${picked.length === 1 ? '' : 's'}`, () => {
+    set({ reviewing: false, ticks: undefined });
+    send('clean', { paths: picked });
+  }, 'primary');
+  go.disabled = !picked.length;
+  return [...results, banner, ...rows, go];
 }
 
 const TABS = [['worktrees', 'Worktrees'], ['launchpad', 'Launchpad'], ['graph', 'Graph'], ['history', 'File history']];
@@ -300,16 +337,21 @@ function draw() {
     : state.tab === 'launchpad' ? launchpad()
     : state.tab === 'graph' ? graph()
     : state.tab === 'history' ? history()
-    : [forks(state.trees), ...state.trees.map((w) => card(w, state.current))];
+    : [...cleanUp(), grove(), ...(state.focus && state.trees.some((w) => w.path === state.focus)
+      ? state.trees.filter((w) => w.path === state.focus) : state.trees).map((w) => card(w, state.current))];
   app.className = '';
+  // Redrawing replaces every node. Focus returns only to the same control, never to its neighbour.
+  const key = (node) => `${node.closest('[data-key]')?.dataset.key}|${node.textContent || node.placeholder || node.type}`;
+  const focused = app.contains(document.activeElement) ? key(document.activeElement) : undefined;
   app.replaceChildren(tabs, ...body);
+  if (focused) [...app.querySelectorAll('button, input')].find((node) => key(node) === focused)?.focus();
 }
 
 window.addEventListener('message', ({ data }) => {
   if (data.error) return app.replaceChildren(el('div', 'message', data.error));
   // A reply for a row that has since been closed is dropped.
   if (data.detail) return data.detail.key === state.open && set({ detail: data.detail.text });
-  if (data.trees) return set({ trees: data.trees, current: data.current });
+  if (data.trees) return set({ trees: data.trees, current: data.current, looks: data.looks, found: data.found, cleaned: data.cleaned });
   set({ problem: undefined, ...data });
 });
 vscode.postMessage({ command: 'ready' });
